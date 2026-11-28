@@ -44,6 +44,7 @@ class NMFConfig:
     speckle_rel_threshold: float = 0.1  # also count islands among only pixels >= this fraction of peak, so a faint halo doesn't shield specks
     final_refit_radius: int = 0  # dilate every support by this many px after the HALS loop, no correlation gate (0 = off)
     final_refit_iters: int = 0  # ungated HALS iterations on the dilated supports, so neighbouring footprints can overlap
+    merge_background_subtracted: bool = True  # merge on corr(UV - U F1 F2, c) instead of corr(UV, c)
 
 @dataclass
 class SinglepassDemixingConfig:

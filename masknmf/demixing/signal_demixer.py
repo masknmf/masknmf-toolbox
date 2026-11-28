@@ -3186,11 +3186,14 @@ class DemixingState(SignalProcessingState):
                                     v_bkgd.shape[0],
                                     device=self.device,
                                     dtype=v_bkgd.dtype)
+        v_f2t = torch.empty(self.temporal_compressed.shape[0], v_bkgd.shape[0],
+                            device=self.device, dtype=v_bkgd.dtype)  # V F2^T, reused by the merge correlation images
         for k in range(num_iters):
             start = k * self.frame_batch_size
             end = min(start + self.frame_batch_size, v_bkgd.shape[0])
             v_bkgd_curr = v_bkgd[start:end, :].T
-            output = torch.sparse.mm(self.spatial_compressed, self.temporal_compressed @ v_bkgd_curr)
+            v_f2t[:, start:end] = self.temporal_compressed @ v_bkgd_curr
+            output = torch.sparse.mm(self.spatial_compressed, v_f2t[:, start:end])
             output.addmm_(self.a, self.c.T @ v_bkgd_curr, alpha=-1)
             output.addr_(self.b[:, 0], v_bkgd_curr.sum(dim=0), alpha=-1)
             output = torch.sparse.mm(self.spatial_compressed_local_projector, output)
@@ -3198,6 +3201,7 @@ class DemixingState(SignalProcessingState):
 
         ring_weighted_left_term = self.lowrank_ring_update(new_left_term)
         self.factorized_ring_term = (ring_weighted_left_term, v_bkgd)
+        self._v_f2t_cache = (v_bkgd, v_f2t)  # valid while factorized_ring_term[1] is v_bkgd (F1-only updates keep it)
 
     def spatial_update(self, plot_en=False):
         self.a = regression_update.spatial_update_hals(
@@ -3538,6 +3542,18 @@ class DemixingState(SignalProcessingState):
         self.update_hals_scheduler()
         logger.debug(f"despeckle: footprint support went from {num_before} to {int(self.a._nnz())} pixels")
 
+    def _set_standard_correlation_background(self):
+        """Point the standard correlation images at the current fluctuating background (or none if there is none)."""
+        ring = self.factorized_ring_term
+        if ring is None or ring[0] is None or ring[1] is None:
+            self.standard_correlation_image.background = None
+            return
+        cache = getattr(self, "_v_f2t_cache", None)
+        if cache is not None and cache[0] is ring[1]:
+            self.standard_correlation_image.background = (ring[0], ring[1], cache[1])
+        else:
+            self.standard_correlation_image.background = (ring[0], ring[1])
+
     def merge_signals(self, merge_corr_thr, merge_overlap_thr, plot_en):
         (
             self.a,
@@ -3578,6 +3594,7 @@ class DemixingState(SignalProcessingState):
             speckle_rel_threshold: float = 0.1,
             final_refit_radius: int = 0,
             final_refit_iters: int = 0,
+            merge_background_subtracted: bool = True,
     ):
         """
         Function for computing background, spatial and temporal components of neurons. Uses HALS updates to iteratively
@@ -3603,6 +3620,8 @@ class DemixingState(SignalProcessingState):
                 to be merged.
             update_frequency (int): Determines how frequently we perform  spatial support updates and delete and merge
                 neural signal estimates. For example, the default value of 4 means every 4 HALS iterations, we perform this step.
+            merge_background_subtracted (bool): Merge on correlation images of the movie minus the current fluctuating
+                background (UV - U F1 F2) instead of UV. Matters when the background dominates the pixel variance (1p).
             c_nonneg (bool): Indicates whether the temporal estimates are allowed to be negative;
                 this is useful for e.g. in voltage imaging.
             denoise (list | bool): Indicates whether to run a denoiser at each HALS iteration on the temporal traces.
@@ -3694,6 +3713,8 @@ class DemixingState(SignalProcessingState):
             if update_frequency and ((iters + 1) % update_frequency == 0):
                 ##First: Compute correlation images
                 self.standard_correlation_image.temporal_demixed = self.c
+                if merge_background_subtracted:
+                    self._set_standard_correlation_background()
 
                 # Merge signals as needed and update the scheduler
                 original_shape = self.a.shape[1]
@@ -3778,8 +3799,9 @@ class DemixingState(SignalProcessingState):
             factorized_background_term1= self.factorized_ring_term[0],
             factorized_background_term2= self.factorized_ring_term[1],
             static_baseline = self.b.squeeze(),
-            standard_correlation_image_mean=self.standard_correlation_image.standard_correlation_image_mean,
-            standard_correlation_image_normalizer=self.standard_correlation_image.standard_correlation_image_normalizer,
+            # the UV statistics: exported results rebuild these images from UV, whatever background merging used
+            standard_correlation_image_mean=self.standard_correlation_image.flyweight.standard_correlation_image_mean,
+            standard_correlation_image_normalizer=self.standard_correlation_image.flyweight.standard_correlation_image_normalizer,
             residual_correlation_image_support_values=self.residual_correlation_image.residual_correlation_image_support_values,
             residual_correlation_image_mean=self.residual_correlation_image.residual_correlation_image_mean,
             residual_correlation_image_normalizer=self.residual_correlation_image.residual_correlation_image_normalizer,
