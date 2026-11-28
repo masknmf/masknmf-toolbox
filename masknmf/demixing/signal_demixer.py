@@ -1193,7 +1193,6 @@ def spatial_temporal_ini_uv(
 def delete_comp(
         spatial_components,
         temporal_components,
-        standard_correlation_image: StandardCorrelationImages,
         spatial_masks,
         components_to_delete,
         reasoning_message,
@@ -1206,7 +1205,6 @@ def delete_comp(
         spatial_components (torch.sparse_coo_tensor): Dimensions (d, K), d = number of pixels in movie,
             K = number of neurons
         temporal_components (torch.Tensor): Dimensions (T, K), K = number of neurons in movie
-        standard_correlation_image (StandardCorrelationImages): Dimensions (d, K). d = number of pixels in movie, K = number of neurons
         spatial_masks (torch.sparse_coo_tensor): Dimensions (d, K). Dtype bool. d = number of pixels in movie, K = number of neurons
         components_to_delete (torch.tensor): 1D tensor indicating which components to delete
         reasoning_message (str): An option to provide a reason for why deletion is happening
@@ -1241,16 +1239,12 @@ def delete_comp(
             ini=False,
         )
 
-    standard_correlation_image.temporal_demixed = torch.index_select(
-        standard_correlation_image.temporal_demixed, 1, neg
-    )
     spatial_masks = csr_index_select_cols(spatial_masks, neg)
     spatial_components = csr_index_select_cols(spatial_components, neg)
     temporal_components = torch.index_select(temporal_components, 1, neg)
     return (
         spatial_components,
         temporal_components,
-        standard_correlation_image,
         spatial_masks,
     )
 
@@ -3224,12 +3218,10 @@ class DemixingState(SignalProcessingState):
             (
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
             ) = delete_comp(
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
                 temp,
                 "zero a!",
@@ -3262,12 +3254,10 @@ class DemixingState(SignalProcessingState):
             (
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
             ) = delete_comp(
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
                 temp,
                 "zero c!",
