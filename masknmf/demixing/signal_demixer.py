@@ -2885,6 +2885,14 @@ class DemixingState(SignalProcessingState):
     def num_frames(self) -> int:
         return self.shape[2]
 
+    @staticmethod
+    def _robust_noise_term_from_standard_deviation(per_pixel_std: torch.Tensor, quantile:float=0.1):
+        baseline = torch.quantile(per_pixel_std.flatten(), quantile)
+        logger.debug(f"baseline is {baseline}")
+        noise_std_term = torch.ones_like(per_pixel_std) * baseline
+        return noise_std_term
+
+
     def _sketch_robust_variance_term(self, num_frames: int = 5000):
         """
         Estimate the pixelwise variance of the data
@@ -2914,11 +2922,49 @@ class DemixingState(SignalProcessingState):
         relu_fn = torch.nn.ReLU()
         variance_cumulator = relu_fn(sq_cumulator - mean_cumulator**2)
         variance_cumulator = torch.sqrt(variance_cumulator)
-        baseline = torch.quantile(variance_cumulator.flatten(), 0.1)
-        logger.debug(f"baseline is {baseline}")
 
-        output = torch.ones_like(variance_cumulator) * baseline
+        output = self._robust_noise_term_from_standard_deviation(variance_cumulator)
         return output.reshape(self.fov_height, self.fov_width), compression_pixelwise_norms.reshape(self.fov_height, self.fov_width)
+
+    def update_robust_noise_term(self):
+        """
+        Update the robust noise term when the background term has changed
+        Computes the variance of (UV - Uf1f2) where Uf1f2 is the fluctuating background estimate
+
+        We need to compute diag(UVV^TU^T) - 2*diag(UVf2^tf1^tU^t) + Uf1f2f2^Tf1^T
+
+        This routine is only run with the DemixingState.demix() function, and it assumes that a pixelwise_norm image exists
+        (this is equal to diag(UVV^tU^t), a 1D vectorized image in C order).
+
+        Note that f2 has orthogonal rows, so f2f2^T is the identity, and diag(Uf1f2f2^Tf1^T) = diag(Uf1f1^1U^T)
+        """
+        num_frames = self.num_frames
+
+        new_pixelwise_norm = torch.square(self.compression_pixelwise_norms.clone())[..., None] / num_frames
+        f1, f2 = self.factorized_ring_term[0], self.factorized_ring_term[1]
+        background_rank = f1.shape[1]
+        num_iters = math.ceil(background_rank / self.frame_batch_size) ## This is the background rank
+
+        ## Step 1: Compute mean of this residual image
+        mean_right_term = torch.mean(self.temporal_compressed, dim=1, keepdim=True) - f1 @ torch.mean(f2, dim=1, keepdim=True)
+        mean = torch.sparse.mm(self.spatial_compressed, mean_right_term)
+
+        for k in range(num_iters):
+            start_idx = k * self.frame_batch_size
+            end_idx = min(background_rank, start_idx + self.frame_batch_size)
+            curr_v_f2t= self.temporal_compressed @ f2[start_idx:end_idx, :].T
+            curr_uv_f2t = torch.sparse.mm(self.spatial_compressed, curr_v_f2t)
+            curr_uf1 = torch.sparse.mm(self.spatial_compressed, f1[:, start_idx:end_idx])
+            new_pixelwise_norm += -2 * torch.sum(curr_uv_f2t * curr_uf1, dim=1, keepdim=True)/num_frames
+            new_pixelwise_norm += torch.sum(curr_uf1 * curr_uf1, dim=1, keepdim=True)/num_frames
+
+        per_pixel_variance = new_pixelwise_norm - torch.square(mean)
+        relu_fn = torch.nn.ReLU()
+        variance_cumulator = relu_fn(per_pixel_variance)
+        variance_cumulator = torch.sqrt(variance_cumulator)
+
+        self.robust_noise_term = self._robust_noise_term_from_standard_deviation(variance_cumulator).reshape(self.fov_height, self.fov_width)
+
 
     @property
     def state_description(self):
@@ -3532,17 +3578,17 @@ class DemixingState(SignalProcessingState):
         self.update_hals_scheduler()
         logger.debug(f"despeckle: footprint support went from {num_before} to {int(self.a._nnz())} pixels")
 
-    def _set_standard_correlation_background(self):
-        """Point the standard correlation images at the current fluctuating background (or none if there is none)."""
-        ring = self.factorized_ring_term
-        if ring is None or ring[0] is None or ring[1] is None:
-            self.standard_correlation_image.background = None
-            return
-        cache = getattr(self, "_v_f2t_cache", None)
-        if cache is not None and cache[0] is ring[1]:
-            self.standard_correlation_image.background = (ring[0], ring[1], cache[1])
-        else:
-            self.standard_correlation_image.background = (ring[0], ring[1])
+    # def _set_standard_correlation_background(self):
+    #     """Point the standard correlation images at the current fluctuating background (or none if there is none)."""
+    #     ring = self.factorized_ring_term
+    #     if ring is None or ring[0] is None or ring[1] is None:
+    #         self.standard_correlation_image.background = None
+    #         return
+    #     cache = getattr(self, "_v_f2t_cache", None)
+    #     if cache is not None and cache[0] is ring[1]:
+    #         self.standard_correlation_image.background = (ring[0], ring[1], cache[1])
+    #     else:
+    #         self.standard_correlation_image.background = (ring[0], ring[1])
 
     def merge_signals(self, merge_corr_thr, merge_overlap_thr, plot_en):
         (
@@ -3702,9 +3748,11 @@ class DemixingState(SignalProcessingState):
 
             if update_frequency and ((iters + 1) % update_frequency == 0):
                 ##First: Compute correlation images
-                self.standard_correlation_image.temporal_demixed = self.c
-                if merge_background_subtracted:
-                    self._set_standard_correlation_background()
+                if background_enabled:
+                    self.update_robust_noise_term()
+                    self.initialize_standard_correlation_image()
+                else:
+                    self.standard_correlation_image.temporal_demixed = self.c
 
                 # Merge signals as needed and update the scheduler
                 original_shape = self.a.shape[1]
@@ -3746,7 +3794,6 @@ class DemixingState(SignalProcessingState):
         if self.factorized_ring_term is not None and reassign_background:
             _, c_diff = self.reassign_background_to_signal(max(1, ring_radius // 2), c_nonneg=False) #This adds/subtracts signal back to "c"
             self.factorized_ring_term = self.apply_reassignment_background_term(c_diff)
-
 
         self.standard_correlation_image.temporal_demixed = self.c
         self.compute_residual_correlation_image()
