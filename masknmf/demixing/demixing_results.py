@@ -258,7 +258,7 @@ class DemixingResults(Serializer, BaseResults):
         self._standard_correlation_images = None
         self._trend_array = None
 
-
+        self._background_to_signal_correlation_image = None
 
         #Manage state of relevant arrays
         self._rescale = False
@@ -659,27 +659,48 @@ class DemixingResults(Serializer, BaseResults):
     @property
     def background_to_signal_correlation_image(self) -> None | StandardCorrelationImages:
         """
-        This array will not use the FlyWeight pattern that the other arrays use, since this is primarily an exploratory
-        property. If this becomes crucial, can re-organize.
+        Correlation of each demixed trace with the fluctuating background U @ F1 @ F2, at every pixel.
+
+        Built on first access, cached, and kept on the CPU. It is a standalone object: it is not stored in the results
+        flyweight, so moving the results to another device leaves it where it is. F1 @ F2 (rank x frames) is never
+        formed: the background is expressed as (U F1) @ F2, with U F1 of shape (pixels, r). Uses the stored mean and
+        normalizer when the results file has them (older runs), otherwise computes them from U, F1 and F2:
+            mean_x = (U F1)_x . mu,                          mu = F2 1 / T
+            normalizer_x^2 = (U F1)_x G (U F1)_x^T,          G = F2 F2^T - T mu mu^T
         """
-        if self.background_correlation_image_mean is not None and self.background_correlation_image_normalizer is not None:
-            return StandardCorrelationImages.from_tensors(self.spatial_compressed,
-                                                          self.factorized_background_term1 @ self.factorized_background_term2,
-                                                          self.temporal_demixed,
-                                                          self.background_correlation_image_mean,
-                                                          self.background_correlation_image_normalizer,
-                                                          (self._shape[1], self._shape[2]))
-        else:
-            if self.factorized_background_term[0] is not None and self.factorized_background_term[1] is not None:
-                from masknmf.demixing.signal_demixer import _compute_standard_correlation_image
-                return _compute_standard_correlation_image(self.spatial_compressed,
-                                                         self.factorized_background_term[0] @
-                                                         self.factorized_ring_term[1],
-                                                         self.c,
-                                                         (self.fov_height, self.fov_width),
-                                                         pixel_batch_size=self.pixel_batch_size,
-                                                         device=self.device)
-        return None
+        f1, f2 = self.factorized_background_term1, self.factorized_background_term2
+        if f1 is None or f2 is None:
+            return None
+        if getattr(self, "_background_to_signal_correlation_image", None) is None:
+            cpu = torch.device("cpu")
+            u = self.spatial_compressed.to(cpu)
+            f1 = f1.to(cpu)
+            f2 = f2.to(cpu)
+            u_f1 = torch.sparse.mm(u, f1)                                    # (pixels, r): background = (U F1) F2
+
+            mean = self.background_correlation_image_mean
+            normalizer = self.background_correlation_image_normalizer
+            if mean is not None and normalizer is not None:
+                mean = mean.to(cpu).reshape(-1)
+                normalizer = normalizer.to(cpu).reshape(-1)
+            else:
+                num_frames = f2.shape[1]
+                f2_64 = f2.double()
+                mu = f2_64.mean(dim=1)                                       # (r,)
+                g = f2_64 @ f2_64.T - num_frames * torch.outer(mu, mu)       # (r, r), centered Gram of F2
+                u_f1_64 = u_f1.double()
+                mean = (u_f1_64 @ mu).to(u_f1.dtype)
+                normalizer = ((u_f1_64 @ g) * u_f1_64).sum(dim=1).clamp_min(0).sqrt().to(u_f1.dtype)
+
+            self._background_to_signal_correlation_image = StandardCorrelationImages.from_tensors(
+                u_f1.to_sparse_coo(),
+                f2,
+                self.temporal_demixed.to(cpu),
+                mean,
+                normalizer,
+                (self.shape[1], self.shape[2]),
+            )
+        return self._background_to_signal_correlation_image
 
     @property
     def residual_correlation_images(self) -> None | ResidualCorrelationImages:

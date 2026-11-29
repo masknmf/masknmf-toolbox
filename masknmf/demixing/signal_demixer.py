@@ -3836,7 +3836,19 @@ class DemixingState(SignalProcessingState):
         if self.factorized_ring_term is not None and reassign_background:
             _, c_diff = self.reassign_background_to_signal(max(1, ring_radius // 2), c_nonneg=False) #This adds/subtracts signal back to "c"
             self.factorized_ring_term = self.apply_reassignment_background_term(c_diff)
-
+            self.robust_noise_term, current_pixelwise_norm = self.update_robust_noise_term()
+            self.standard_correlation_image = _compute_standard_correlation_image(self.spatial_compressed,
+                                                                                  self.temporal_compressed,
+                                                                                  self.c,
+                                                                                  (self.fov_height, self.fov_width),
+                                                                                  factorized_background_term1=
+                                                                                  self.factorized_ring_term[0],
+                                                                                  factorized_background_term2=
+                                                                                  self.factorized_ring_term[1],
+                                                                                  noise_std=self.robust_noise_term,
+                                                                                  pixelwise_norms=current_pixelwise_norm,
+                                                                                  pixel_batch_size=self.pixel_batch_size
+                                                                                  )
         self.standard_correlation_image.temporal_demixed = self.c
         self.compute_residual_correlation_image()
 
@@ -3883,5 +3895,4 @@ class DemixingState(SignalProcessingState):
             global_residual_correlation_image=torch.from_numpy(self._curr_corr_image),
             device="cpu",
         )
-
         return self.results
