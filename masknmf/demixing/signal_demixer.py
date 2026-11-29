@@ -1003,22 +1003,20 @@ def get_local_correlation_structure(
         indices_curr = indices_curr_2d.reshape(x_interval * y_interval,)
 
         u_sparse_crop = csr_index_select_rows(u_sparse, indices_curr)
-        Yd = torch.sparse.mm(u_sparse_crop, v).reshape(x_interval, y_interval, -1)
+        Yd = torch.sparse.mm(u_sparse_crop, v)#.reshape(x_interval, y_interval, -1)
         if resid_flag:
             a_sparse_crop = csr_index_select_rows(a_csr, indices_curr) ##TODO: deal with just csr "a" tensor
-
-            ac_mov = torch.sparse.mm(a_sparse_crop, c.T).reshape(x_interval, y_interval, -1)
-            Yd -= ac_mov
+            Yd.addmm_(a_sparse_crop, c.T, alpha=-1)
 
         if background_flag:
-            background_subset = torch.sparse.mm(u_sparse_crop, fluctuating_background_term1) @ fluctuating_background_term2
-            background_subset = background_subset.reshape(x_interval, y_interval, -1)
-            Yd -= background_subset
+            background_subset_term1 = torch.sparse.mm(u_sparse_crop, fluctuating_background_term1)# fluctuating_background_term2
+            Yd.addmm_(background_subset_term1, fluctuating_background_term2, alpha=-1)
 
         if detrender is not None:
-            curr_height, curr_width, curr_frames = Yd.shape
-            Yd, _ = detrender(Yd.reshape(curr_height * curr_width, curr_frames).T) #frames x pixels
-            Yd = Yd.T.reshape(curr_height, curr_width, curr_frames)
+            Yd, _ = detrender(Yd.T) #frames x pixels
+            Yd = Yd.T #(pixels x frames) again
+
+        Yd = Yd.reshape(x_interval, y_interval, -1)
 
         point1_curr, point2_curr, rho_curr = neighbor_correlations(Yd, indices_curr_2d, robust_corr_values, th,
                                                                    sign=sign, tol=tol)
@@ -2652,11 +2650,11 @@ class InitializingState(SignalProcessingState):
                 f"Computing correlation data structure with MAD threshold  {mad_threshold}"
             )
 
-            if self.factorized_ring_term[0] is None or torch.count_nonzero(self.factorized_ring_term[0]) == 0:
+            if self.factorized_ring_term is None or torch.count_nonzero(self.factorized_ring_term[0]) == 0:
                 factorized_term1 = None
             else:
                 factorized_term1 = self.factorized_ring_term[0]
-            if self.factorized_ring_term[1] is None or torch.count_nonzero(self.factorized_ring_term[1]) == 0:
+            if self.factorized_ring_term is None or torch.count_nonzero(self.factorized_ring_term[1]) == 0:
                 factorized_term2 = None
             else:
                 factorized_term2 = self.factorized_ring_term[1]
