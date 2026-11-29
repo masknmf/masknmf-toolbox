@@ -2990,7 +2990,7 @@ class DemixingState(SignalProcessingState):
             new_pixelwise_norm += torch.sum(curr_uf1 * curr_uf1, dim=1, keepdim=True)/num_frames
 
         movie_pixelwise_norm = new_pixelwise_norm * num_frames
-        movie_pixelwise_norm = torch.sqrt(movie_pixelwise_norm)
+        movie_pixelwise_norm = torch.sqrt(movie_pixelwise_norm.clamp(0))
         per_pixel_variance = new_pixelwise_norm - torch.square(mean)
         relu_fn = torch.nn.ReLU()
         movie_std = relu_fn(per_pixel_variance)
