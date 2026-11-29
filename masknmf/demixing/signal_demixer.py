@@ -579,7 +579,7 @@ def _compute_standard_correlation_image(
             u_subset = csr_index_select_rows(spatial_compressed, idx)
             expanded_subset = torch.sparse.mm(u_subset, temporal_compressed)
             if has_background:
-                expanded_subset -= torch.sparse.mm(u_subset, fluctuating_background_term1) @ fluctuating_background_term2
+                expanded_subset -= torch.sparse.mm(u_subset, factorized_background_term1) @ factorized_background_term2
             norms_sq[start:end] = expanded_subset.square().sum(dim=1)
     else:
         norms_sq = pixelwise_norms.reshape(-1).square()
@@ -3274,7 +3274,6 @@ class DemixingState(SignalProcessingState):
 
         ring_weighted_left_term = self.lowrank_ring_update(new_left_term)
         self.factorized_ring_term = (ring_weighted_left_term, v_bkgd)
-        self._v_f2t_cache = (v_bkgd, v_f2t)  # valid while factorized_ring_term[1] is v_bkgd (F1-only updates keep it)
 
     def spatial_update(self, plot_en=False):
         self.a = regression_update.spatial_update_hals(
@@ -3611,17 +3610,6 @@ class DemixingState(SignalProcessingState):
         self.update_hals_scheduler()
         logger.debug(f"despeckle: footprint support went from {num_before} to {int(self.a._nnz())} pixels")
 
-    # def _set_standard_correlation_background(self):
-    #     """Point the standard correlation images at the current fluctuating background (or none if there is none)."""
-    #     ring = self.factorized_ring_term
-    #     if ring is None or ring[0] is None or ring[1] is None:
-    #         self.standard_correlation_image.background = None
-    #         return
-    #     cache = getattr(self, "_v_f2t_cache", None)
-    #     if cache is not None and cache[0] is ring[1]:
-    #         self.standard_correlation_image.background = (ring[0], ring[1], cache[1])
-    #     else:
-    #         self.standard_correlation_image.background = (ring[0], ring[1])
 
     def merge_signals(self, merge_corr_thr, merge_overlap_thr, plot_en):
         (
@@ -3833,7 +3821,7 @@ class DemixingState(SignalProcessingState):
             self.temporal_update(denoise=False, plot_en=plot_en, c_nonneg=False)
 
         ## Finally reassign any signal from the background that belongs to sources:
-        if self.factorized_ring_term is not None and reassign_background:
+        if torch.count_nonzero(self.factorized_ring_term[0]) > 0 and torch.count_nonzero(self.factorized_ring_term[1]) > 0 and reassign_background:
             _, c_diff = self.reassign_background_to_signal(max(1, ring_radius // 2), c_nonneg=False) #This adds/subtracts signal back to "c"
             self.factorized_ring_term = self.apply_reassignment_background_term(c_diff)
             self.robust_noise_term, current_pixelwise_norm = self.update_robust_noise_term()
@@ -3864,8 +3852,8 @@ class DemixingState(SignalProcessingState):
             batch_size=self.pixel_batch_size,
             a=self.a,
             c=self.c,
-            fluctuating_background_term1=self.factorized_ring_term[0] if self.factorized_ring_term is not None else None,
-            fluctuating_background_term2=self.factorized_ring_term[1] if self.factorized_ring_term is not None else None,
+            fluctuating_background_term1=self.factorized_ring_term[0] if torch.count_nonzero(self.factorized_ring_term[0]) > 0 else None,
+            fluctuating_background_term2=self.factorized_ring_term[1] if torch.count_nonzero(self.factorized_ring_term[1]) > 0 else None,
             detrender=self.detrender,
             sign=sign
         )
