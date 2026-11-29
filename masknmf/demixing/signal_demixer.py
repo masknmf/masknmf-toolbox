@@ -3839,13 +3839,7 @@ class DemixingState(SignalProcessingState):
 
         self.standard_correlation_image.temporal_demixed = self.c
         self.compute_residual_correlation_image()
-        background_to_signal_correlation_image = _compute_standard_correlation_image(self.spatial_compressed,
-                                                                                     self.factorized_ring_term[0] @
-                                                                                     self.factorized_ring_term[1],
-                                                                                     self.c,
-                                                                                     (self.fov_height, self.fov_width),
-                                                                                     pixel_batch_size=self.pixel_batch_size,
-                                                                                     device=self.device)
+
 
         (
             self._curr_corr_image
@@ -3884,8 +3878,8 @@ class DemixingState(SignalProcessingState):
             residual_correlation_image_support_values=self.residual_correlation_image.residual_correlation_image_support_values,
             residual_correlation_image_mean=self.residual_correlation_image.residual_correlation_image_mean,
             residual_correlation_image_normalizer=self.residual_correlation_image.residual_correlation_image_normalizer,
-            background_correlation_image_mean=background_to_signal_correlation_image.standard_correlation_image_mean,
-            background_correlation_image_normalizer=background_to_signal_correlation_image.standard_correlation_image_normalizer,
+            background_correlation_image_mean=None,#background_to_signal_correlation_image.standard_correlation_image_mean,
+            background_correlation_image_normalizer=None, #background_to_signal_correlation_image.standard_correlation_image_normalizer,
             global_residual_correlation_image=torch.from_numpy(self._curr_corr_image),
             device="cpu",
         )

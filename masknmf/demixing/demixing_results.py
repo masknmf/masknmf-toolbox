@@ -660,9 +660,9 @@ class DemixingResults(Serializer, BaseResults):
     def background_to_signal_correlation_image(self) -> None | StandardCorrelationImages:
         """
         This array will not use the FlyWeight pattern that the other arrays use, since this is primarily an exploratory
-        property. If this becomes crucial, can re-organize
+        property. If this becomes crucial, can re-organize.
         """
-        if self.background_correlation_image_mean is not None:
+        if self.background_correlation_image_mean is not None and self.background_correlation_image_normalizer is not None:
             return StandardCorrelationImages.from_tensors(self.spatial_compressed,
                                                           self.factorized_background_term1 @ self.factorized_background_term2,
                                                           self.temporal_demixed,
@@ -670,7 +670,16 @@ class DemixingResults(Serializer, BaseResults):
                                                           self.background_correlation_image_normalizer,
                                                           (self._shape[1], self._shape[2]))
         else:
-            return None
+            if self.factorized_background_term[0] is not None and self.factorized_background_term[1] is not None:
+                from masknmf.demixing.signal_demixer import _compute_standard_correlation_image
+                return _compute_standard_correlation_image(self.spatial_compressed,
+                                                         self.factorized_background_term[0] @
+                                                         self.factorized_ring_term[1],
+                                                         self.c,
+                                                         (self.fov_height, self.fov_width),
+                                                         pixel_batch_size=self.pixel_batch_size,
+                                                         device=self.device)
+        return None
 
     @property
     def residual_correlation_images(self) -> None | ResidualCorrelationImages:
