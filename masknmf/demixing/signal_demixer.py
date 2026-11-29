@@ -2652,6 +2652,15 @@ class InitializingState(SignalProcessingState):
                 f"Computing correlation data structure with MAD threshold  {mad_threshold}"
             )
 
+            if self.factorized_ring_term[0] is None or torch.count_nonzero(self.factorized_ring_term[0]) == 0:
+                factorized_term1 = None
+            else:
+                factorized_term1 = self.factorized_ring_term[0]
+            if self.factorized_ring_term[1] is None or torch.count_nonzero(self.factorized_ring_term[1]) == 0:
+                factorized_term2 = None
+            else:
+                factorized_term2 = self.factorized_ring_term[1]
+
             (
                 self._curr_corr_image
             ) = get_local_correlation_structure(
@@ -2663,8 +2672,8 @@ class InitializingState(SignalProcessingState):
                 batch_size=self.pixel_batch_size,
                 a=self.a,
                 c=self.c,
-                fluctuating_background_term1=self.factorized_ring_term[0] if self.factorized_ring_term is not None else None,
-                fluctuating_background_term2=self.factorized_ring_term[1] if self.factorized_ring_term is not None else None,
+                fluctuating_background_term1=factorized_term1,
+                fluctuating_background_term2=factorized_term2,
                 detrender=detrender,
                 sign = sign
             )
