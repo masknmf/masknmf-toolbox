@@ -2966,8 +2966,6 @@ class DemixingState(SignalProcessingState):
 
         This routine is only run with the DemixingState.demix() function, and it assumes that a pixelwise_norm image exists
         (this is equal to diag(UVV^tU^t), a 1D vectorized image in C order).
-
-        Note that f2 has orthogonal rows, so f2f2^T is the identity, and diag(Uf1f2f2^Tf1^T) = diag(Uf1f1^1U^T)
         """
         num_frames = self.num_frames
 
@@ -2986,8 +2984,9 @@ class DemixingState(SignalProcessingState):
             curr_v_f2t= self.temporal_compressed @ f2[start_idx:end_idx, :].T
             curr_uv_f2t = torch.sparse.mm(self.spatial_compressed, curr_v_f2t)
             curr_uf1 = torch.sparse.mm(self.spatial_compressed, f1[:, start_idx:end_idx])
+            curr_uf1f2f2t = torch.sparse.mm(self.spatial_compressed, f1@(f2@f2.T[:, start_idx:end_idx]))
             new_pixelwise_norm += -2 * torch.sum(curr_uv_f2t * curr_uf1, dim=1, keepdim=True)/num_frames
-            new_pixelwise_norm += torch.sum(curr_uf1 * curr_uf1, dim=1, keepdim=True)/num_frames
+            new_pixelwise_norm += torch.sum(curr_uf1 * curr_uf1f2f2t, dim=1, keepdim=True)/num_frames
 
         movie_pixelwise_norm = new_pixelwise_norm * num_frames
         movie_pixelwise_norm = torch.sqrt(movie_pixelwise_norm.clamp(0))
