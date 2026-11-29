@@ -1003,7 +1003,7 @@ def get_local_correlation_structure(
         indices_curr = indices_curr_2d.reshape(x_interval * y_interval,)
 
         u_sparse_crop = csr_index_select_rows(u_sparse, indices_curr)
-        Yd = torch.sparse.mm(u_sparse_crop, v)#.reshape(x_interval, y_interval, -1)
+        Yd = torch.sparse.mm(u_sparse_crop, v)
         if resid_flag:
             a_sparse_crop = csr_index_select_rows(a_csr, indices_curr) ##TODO: deal with just csr "a" tensor
             Yd.addmm_(a_sparse_crop, c.T, alpha=-1)

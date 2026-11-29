@@ -121,64 +121,53 @@ def fov_tiles(fov_height: int, fov_width: int, pixel_batch_size: int) -> Iterato
             yield row_start, min(row_start + tilesize, fov_height), col_start, min(col_start + tilesize, fov_width)
 
 
-def neighbor_correlations(movie_tile: torch.Tensor,
-                          pixel_ids: torch.Tensor,
-                          noise_std: torch.Tensor,
-                          mad_threshold: int,
-                          sign: Literal["positive", "negative", "unconstrained"] = "unconstrained",
-                          tol: float = 0.000001) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Robust correlations between every pair of 8-connected neighbours in one tile.
-
-    Each trace is MAD-thresholded (mad_threshold 0 skips it), mean-subtracted and divided by
-    sqrt(sum of squares + num_frames * noise_std ** 2), so a pixel whose variance is near the noise floor correlates
-    weakly with everything.
-
-    Parameters
-    ----------
-    movie_tile : torch.Tensor
-        Shape (height, width, frames).
-    pixel_ids : torch.Tensor
-        Shape (height, width). Index of each pixel in the flattened FOV.
-    noise_std : torch.Tensor
-        Shape (height, width). The robust term per pixel.
-
-    Returns
-    -------
-    point1, point2 : torch.Tensor
-        Flat FOV indices of the two pixels of each pair.
-    correlations : torch.Tensor
-        One correlation per pair, NaN as 0.
-    """
-    num_frames = movie_tile.shape[2]
+def neighbor_correlations(movie_tile, pixel_ids, noise_std, mad_threshold, sign="unconstrained", tol=1e-6):
+    """Given a chunk of a movie (height, width, frames), this computes a correlation image of shape (height, width).
+    We mad threshold each pixel x(t), sending values with the property |x(t) - median(x(t))| < median abs deviation(x(t))
+    to 0. We compute correlation with the values that are left. The correlation image is a (height, width), for each pixel
+    we compute the average correlation between that pixel's thresholded trace and the its neighbors' thresholded traces"""
+    h, w, num_frames = movie_tile.shape
+    x = movie_tile                                                     # (h, w, T), frames contiguous
     if mad_threshold != 0:
-        movie_tile = threshold_data_inplace(movie_tile, mad_threshold, sign=sign)
-
-    movie_tile = movie_tile.permute(2, 0, 1)
-    movie_tile -= torch.nanmean(movie_tile, dim=0, keepdim=True)
-    divisor = torch.nansum(movie_tile * movie_tile, dim=0, keepdim=True) + num_frames * (noise_std ** 2)[None, :]
-    divisor = torch.sqrt(divisor)
+        med = torch.median(x, dim=2, keepdim=True)[0]
+        scratch = torch.sub(x, med)                                    # the only extra full-size float buffer
+        if sign == "positive":
+            wrong_side = scratch <= 0
+        elif sign == "negative":
+            wrong_side = scratch >= 0
+        else:
+            wrong_side = None
+        scratch.abs_()
+        mad = torch.median(scratch, dim=2, keepdim=True)[0]
+        drop = scratch < mad * mad_threshold                           # bool, 1/4 of a float tile
+        if wrong_side is not None:
+            drop.logical_or_(wrong_side)
+            del wrong_side
+        count = num_frames - drop.sum(dim=2, keepdim=True)
+        x.masked_fill_(drop, 0.0)                                      # dropped frames -> 0, no float mask
+        mean = torch.where(count > 0, x.sum(dim=2, keepdim=True) / count, 0.0)
+        x.sub_(mean).masked_fill_(drop, 0.0)                           # center kept frames, dropped stay 0
+        del drop
+    else:
+        scratch = torch.empty_like(x)
+        x.sub_(x.mean(dim=2, keepdim=True))
+    sum_sq = torch.linalg.vector_norm(x, dim=2, keepdim=True).square_()  # fused, no temporary
+    divisor = torch.sqrt(sum_sq + num_frames * (noise_std ** 2)[..., None])
     divisor = torch.nan_to_num(divisor, nan=1.0)
-    divisor[divisor < 0] = 1.0
-    final_divisor = divisor.clone()
-
-    # a divisor of 0 means a 0-mean pixel with 0 variance: the pixel is 0 everywhere, so its normalized trace is 0
-    final_divisor[divisor < tol] = 1.0
-    torch.reciprocal(final_divisor, out=final_divisor)
-    final_divisor[divisor < tol] = 0.0
-    torch.mul(movie_tile, final_divisor, out=movie_tile)
-
-    pairs = (((slice(None, -1), slice(None)), (slice(1, None), slice(None))),  # vertical
-             ((slice(None), slice(None, -1)), (slice(None), slice(1, None))),  # horizontal
-             ((slice(None, -1), slice(None, -1)), (slice(1, None), slice(1, None))),  # top left to bottom right
-             ((slice(1, None), slice(None, -1)), (slice(None, -1), slice(1, None))))  # bottom left to top right
-    point1, point2, correlations = [], [], []
+    divisor = torch.where(divisor < 0, 1.0, divisor)
+    inv = torch.where(divisor < tol, 0.0, 1.0 / torch.where(divisor < tol, 1.0, divisor))
+    x.mul_(inv)
+    pairs = (((slice(None, -1), slice(None)), (slice(1, None), slice(None))),
+             ((slice(None), slice(None, -1)), (slice(None), slice(1, None))),
+             ((slice(None, -1), slice(None, -1)), (slice(1, None), slice(1, None))),
+             ((slice(1, None), slice(None, -1)), (slice(None, -1), slice(1, None))))
+    p1, p2, rho = [], [], []
     for first, second in pairs:
-        rho = torch.nansum(movie_tile[(slice(None),) + first] * movie_tile[(slice(None),) + second], dim=0)
-        point1.append(pixel_ids[first].flatten())
-        point2.append(pixel_ids[second].flatten())
-        correlations.append(torch.nan_to_num(rho.flatten(), nan=0.0))
-    return torch.cat(point1), torch.cat(point2), torch.cat(correlations)
+        prod = scratch[first]                                          # reuse the scratch buffer, no new allocation
+        torch.mul(x[first], x[second], out=prod)
+        rho.append(torch.nan_to_num(prod.sum(dim=2).flatten(), nan=0.0))
+        p1.append(pixel_ids[first].flatten()); p2.append(pixel_ids[second].flatten())
+    return torch.cat(p1), torch.cat(p2), torch.cat(rho)
 
 
 def local_correlation_image(movie,
