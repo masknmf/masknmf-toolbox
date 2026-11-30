@@ -2485,6 +2485,8 @@ class InitializingState(SignalProcessingState):
             frame_batch_size: int = 2000,
             factorized_ring_term: tuple[torch.Tensor, torch.Tensor] | None = None,
             robust_noise_term: float = None,
+            curr_corr_image: torch.Tensor | None = None,
+            mad_threshold: float | None = None
     ):
         self.shape = pmd_arr.shape[1], pmd_arr.shape[2], pmd_arr.shape[0] #height, width, frames
         pixel_batch_size = pixel_batch_size_from_frame_batch_size(self.fov_height, self.fov_width, self.num_frames, frame_batch_size)
@@ -2512,8 +2514,6 @@ class InitializingState(SignalProcessingState):
         else:
             self.robust_noise_term = robust_noise_term
 
-
-
         self._init_results = None
 
         if a is not None:
@@ -2528,7 +2528,16 @@ class InitializingState(SignalProcessingState):
 
         self._results = None
 
-        self._th = None
+        self._th = mad_threshold
+
+        if curr_corr_image is not None:
+            if not (curr_corr_image.shape[0] == self.fov_height and curr_corr_image.shape[1] == self.fov_width):
+                raise ValueError(f"The input correlation image has shape {curr_corr_image.shape} but the data fov has shape"
+                                 f"{self.fov_height},{self.fov_width}")
+            self._curr_corr_image = curr_corr_image
+        else:
+            self._curr_corr_image = None
+
 
 
     def _sketch_robust_variance_term(self, num_frames: int = 5000):
@@ -2645,7 +2654,7 @@ class InitializingState(SignalProcessingState):
             text (bool): If plotting the superpixel image, this determines whether we assign numbers to the superpixels.
             plot_en (bool): Used for debugging; whether to plot the superpixels and pure superpixel plots.
         """
-        if mad_threshold != self._th:
+        if mad_threshold != self._th or self._curr_corr_image is None:
             logger.debug(
                 f"Computing correlation data structure with MAD threshold  {mad_threshold}"
             )
@@ -2903,6 +2912,8 @@ class DemixingState(SignalProcessingState):
 
         self.a_summand = torch.ones((self.fov_height * self.fov_width, 1)).to(self.device)
         self.blocks = None
+        self._mad_threshold = 1
+        self._curr_corr_image = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -3041,7 +3052,9 @@ class DemixingState(SignalProcessingState):
                 self.c,
                 frame_batch_size=self.frame_batch_size,
                 factorized_ring_term=background_term,
-                robust_noise_term=self.robust_noise_term
+                robust_noise_term=self.robust_noise_term,
+                curr_corr_image=self._curr_corr_image,
+                mad_threshold=self._mad_threshold
             )
             logger.debug("Now in the initialization state")
 
@@ -3070,6 +3083,7 @@ class DemixingState(SignalProcessingState):
         self._factorized_ring_term_init[0].clone(), self._factorized_ring_term_init[1].clone())
 
         self._uv_norms = None
+        self._curr_corr_image = None
 
 
     def _validate_factorized_ring_term(self):
@@ -3846,14 +3860,14 @@ class DemixingState(SignalProcessingState):
         self.standard_correlation_image.temporal_demixed = self.c
         self.compute_residual_correlation_image()
 
-
+        self._mad_threshold = 1
         (
             self._curr_corr_image
         ) = get_local_correlation_structure(
             self.spatial_compressed,
             self.temporal_compressed,
             self.shape,
-            1,
+            self._mad_threshold,
             self.robust_noise_term,
             batch_size=self.pixel_batch_size,
             a=self.a,
