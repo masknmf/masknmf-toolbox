@@ -526,17 +526,19 @@ class MaximinSplineDetrend(SplineDetrenderBase):
         )
 
         # Rolling min: negate, max-pool, negate
-        traces_min = -torch.nn.functional.max_pool1d(
-            torch.nn.functional.pad(-traces_smoothed, (self.window_padding, self.window_padding), mode="reflect"),
-            kernel_size=self.window,
-            stride=1,
-        )
+        traces_min = -rolling_max_doubling(-traces_smoothed, self.window)
+        # traces_min = -torch.nn.functional.max_pool1d(
+        #     torch.nn.functional.pad(-traces_smoothed, (self.window_padding, self.window_padding), mode="reflect"),
+        #     kernel_size=self.window,
+        #     stride=1,
+        # )
         # Rolling max of the rolling min
-        traces_max_min = torch.nn.functional.max_pool1d(
-            torch.nn.functional.pad(traces_min, (self.window_padding, self.window_padding), mode="reflect"),
-            kernel_size=self.window,
-            stride=1,
-        )
+        traces_max_min = rolling_max_doubling(traces_min, self.window)
+        # traces_max_min = torch.nn.functional.max_pool1d(
+        #     torch.nn.functional.pad(traces_min, (self.window_padding, self.window_padding), mode="reflect"),
+        #     kernel_size=self.window,
+        #     stride=1,
+        # )
 
         return traces_max_min.squeeze(1).t()  # (num_frames, num_pixels)
 
@@ -553,10 +555,12 @@ class MaximinSplineDetrend(SplineDetrenderBase):
         traces_smoothed = torch.nn.functional.conv1d(padded, self.gaussian_kernel)
 
         # Rolling min (negate, max-pool, negate): length num_frames + 2 * window_padding
-        traces_min = -torch.nn.functional.max_pool1d(-traces_smoothed, kernel_size=self.window, stride=1)
+        traces_min = -rolling_max_doubling(-traces_smoothed, self.window)
+        # traces_min = -torch.nn.functional.max_pool1d(-traces_smoothed, kernel_size=self.window, stride=1)
 
         # Rolling max of the rolling min: length num_frames
-        traces_max_min = torch.nn.functional.max_pool1d(traces_min, kernel_size=self.window, stride=1)
+        traces_max_min = rolling_max_doubling(traces_min, self.window)
+        # traces_max_min = torch.nn.functional.max_pool1d(traces_min, kernel_size=self.window, stride=1)
 
         return traces_max_min.squeeze(1).t()  # (num_frames, num_pixels)
 
@@ -574,3 +578,52 @@ class MaximinSplineDetrend(SplineDetrenderBase):
         coeffs = self.solve_matrix @ baseline_est   # (spline_rank, num_pixels)
         trend = self.basis @ coeffs                 # (num_frames, num_pixels)
         return data - trend, coeffs
+
+def rolling_max(x: torch.Tensor, window: int) -> torch.Tensor:
+    """
+    Sliding-window maximum along the last dimension: the same values as
+    torch.nn.functional.max_pool1d(x, kernel_size=window, stride=1) for x of shape (..., length),
+    in O(length) work instead of O(length * window) (van Herk / Gil-Werman).
+
+    The padded signal is cut into blocks of `window` frames. Within each block a running max from the left (prefix)
+    and from the right (suffix) are taken; every window spans at most two neighbouring blocks, so its max is
+    max(suffix at its start, prefix at its end). Maxima are exact, so the output equals max_pool1d bit for bit.
+    """
+    length = x.shape[-1]
+    if window == 1:
+        return x.clone()
+    if window > length:
+        raise ValueError(f"window {window} is longer than the signal ({length})")
+    num_blocks = -(-length // window)
+    pad = num_blocks * window - length
+    if pad:
+        x = torch.nn.functional.pad(x, (0, pad), value=-torch.inf)
+    blocks = x.reshape(*x.shape[:-1], num_blocks, window)
+    prefix = torch.cummax(blocks, dim=-1).values.reshape(*x.shape[:-1], -1)
+    suffix = torch.cummax(blocks.flip(-1), dim=-1).values.flip(-1).reshape(*x.shape[:-1], -1)
+    out_len = length - window + 1
+    return torch.maximum(suffix[..., :out_len], prefix[..., window - 1: window - 1 + out_len])
+
+
+def rolling_min(x: torch.Tensor, window: int) -> torch.Tensor:
+    """Sliding-window minimum, equal to -max_pool1d(-x, window, stride=1)."""
+    return -rolling_max(-x, window)
+
+
+def rolling_max_doubling(x: torch.Tensor, window: int) -> torch.Tensor:
+    """
+    Same output as rolling_max (and max_pool1d(x, window, stride=1)), with much less temporary memory: no index
+    tensors and no flipped copies. Builds max over spans of 1, 2, 4, ... frames by repeated doubling
+    (log2(window) passes of torch.maximum), then covers the window with two overlapping power-of-two spans.
+    """
+    length = x.shape[-1]
+    if window > length:
+        raise ValueError(f"window {window} is longer than the signal ({length})")
+    out_len = length - window + 1
+    span = 1
+    m = x
+    while 2 * span <= window:
+        m = torch.maximum(m[..., :-span], m[..., span:])         # m[i] = max(x[i : i + 2*span])
+        span *= 2
+    # window = [i, i + window - 1] is covered by spans starting at i and at i + window - span
+    return torch.maximum(m[..., :out_len], m[..., window - span: window - span + out_len])
