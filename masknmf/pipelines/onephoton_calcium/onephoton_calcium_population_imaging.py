@@ -58,12 +58,23 @@ class OnePhotonCalciumPipeline(BasePipeline):
     @classmethod
     def default_configs(cls) -> dict:
         """
+        Tuned for 1p miniscope population imaging of somata about 10 pixels in radius (cell_radius = 10).
+
         Piecewise rigid motion correction with shifts estimated on highpassed frames, compression with denoising,
         global-signal subtraction (rank 20) to make the filtered data, then two demixing passes on the filtered data
-        and two on the unfiltered data. The second unfiltered pass is looser (0.5) and carries the background over.
-        Demixing passes get the run's spline detrender, built from its frame rate.
+        and five on the unfiltered data. The unfiltered passes find signals at correlation thresholds 0.8, 0.6, 0.6,
+        0.6, 0.6; the first starts from the filtered results, the later ones carry the background over. Every pass
+        uses a ring radius of 21 (2 * cell_radius + 1), min_brightness 0.5, merge_threshold 0.8 and
+        deletion_threshold -1 (no deletions by residual correlation). Demixing passes get the run's spline detrender,
+        built from its frame rate. For cells of another size set pipeline.cell_radius.
         """
         default_sign = "positive" #Otherwise unconstrained or negative
+        cell_radius = 10
+        ring_radius = 2 * cell_radius + 1
+        min_brightness = 0.5
+        merge_threshold = 0.8
+        deletion_threshold = -1  # correlations are >= -1, so no signal is deleted by the residual correlation test
+
         filtered_passes = []
         for i in range(2):
             init_conf = SuperpixelInitConfig(mad_correlation_threshold=0.8, min_peak_distance=10, mad_threshold=1,
@@ -71,37 +82,48 @@ class OnePhotonCalciumPipeline(BasePipeline):
             nmf_conf = NMFConfig(maxiter=40,
                                  support_threshold=(0.95,0.7),
                                  ring_model_start_pt=None,
+                                 ring_radius=ring_radius,
+                                 min_brightness=min_brightness,
+                                 merge_threshold=merge_threshold,
+                                 deletion_threshold=deletion_threshold,
                                  sign=default_sign)
             filtered_passes.append(SinglepassDemixingConfig(init_conf, nmf_conf))
 
         # the init of the first unfiltered pass is replaced by the filtered results in run()
-        first_unfiltered = SinglepassDemixingConfig(
+        unfiltered_passes = [SinglepassDemixingConfig(
             SuperpixelInitConfig(mad_correlation_threshold=0.8,
                                  min_peak_distance=10,
                                  patch_size=(50, 50),
                                  sign=default_sign),
             NMFConfig(maxiter=40,
-                      support_threshold=(0.95, 0.7),
+                      support_threshold=(0.95, 0.8),
                       ring_model_start_pt=0,
-                      ring_radius=50,
+                      ring_radius=ring_radius,
                       background_downsampling_factor=50,
+                      min_brightness=min_brightness,
+                      merge_threshold=merge_threshold,
+                      deletion_threshold=deletion_threshold,
                       sign=default_sign)
-        )
-        final_unfiltered = SinglepassDemixingConfig(
-            SuperpixelInitConfig(mad_correlation_threshold=0.5,
-                                 min_peak_distance=10,
-                                 mad_threshold=1,
-                                 residual_threshold=0.3,
-                                 patch_size=(40, 40),
-                                 carry_background=True,
-                                 sign=default_sign),
-            NMFConfig(maxiter=40,
-                      support_threshold=(0.95, 0.6),
-                      ring_model_start_pt=0,
-                      ring_radius=50,
-                      background_downsampling_factor=50,
-                      sign=default_sign)
-        )
+        )]
+        for corr in (0.6, 0.6, 0.6, 0.6):
+            unfiltered_passes.append(SinglepassDemixingConfig(
+                SuperpixelInitConfig(mad_correlation_threshold=corr,
+                                     min_peak_distance=10,
+                                     mad_threshold=1,
+                                     residual_threshold=0.3,
+                                     patch_size=(40, 40),
+                                     carry_background=True,
+                                     sign=default_sign),
+                NMFConfig(maxiter=40,
+                          support_threshold=(0.95, corr),
+                          ring_model_start_pt=0,
+                          ring_radius=ring_radius,
+                          background_downsampling_factor=50,
+                          min_brightness=min_brightness,
+                          merge_threshold=merge_threshold,
+                          deletion_threshold=deletion_threshold,
+                          sign=default_sign)
+            ))
 
         return {'motion_correct_config': PiecewiseRigidMotionCorrectionConfig(minimum_patch_sizes=(100, 100),
                                                                               overlaps=(30, 30),
@@ -112,7 +134,7 @@ class OnePhotonCalciumPipeline(BasePipeline):
                 'global_filter_config': GlobalSignalFilterConfig(rank=20),
                 'spatial_highpass_config': SpatialHighpassConfig(filter_sigma=5.0),
                 'filtered_demixing_config': MultipassDemixingConfig(filtered_passes),
-                'unfiltered_demixing_config': MultipassDemixingConfig([first_unfiltered, final_unfiltered])}
+                'unfiltered_demixing_config': MultipassDemixingConfig(unfiltered_passes)}
 
     def _filtered_compression(self, compression_array: masknmf.CompressionArray) -> masknmf.CompressionArray:
         """The copy of the compressed data the filtered demixing passes run on.
