@@ -3041,6 +3041,10 @@ class DemixingState(SignalProcessingState):
                 "Results do not exist. Run demixing signals before moving to next step."
             )
         else:
+            ring = self.factorized_ring_term
+            ring_nonzero = torch.count_nonzero(ring[0]) > 0 and torch.count_nonzero(ring[1]) > 0
+            reuse_image = carry_background or not ring_nonzero
+
             if carry_background:
                 background_term = self.factorized_ring_term
             else:
@@ -3053,8 +3057,8 @@ class DemixingState(SignalProcessingState):
                 frame_batch_size=self.frame_batch_size,
                 factorized_ring_term=background_term,
                 robust_noise_term=self.robust_noise_term,
-                curr_corr_image=self._curr_corr_image,
-                mad_threshold=self._mad_threshold
+                curr_corr_image=self._curr_corr_image if reuse_image else None,
+                mad_threshold=self._mad_threshold if reuse_image else None,
             )
             logger.debug("Now in the initialization state")
 
