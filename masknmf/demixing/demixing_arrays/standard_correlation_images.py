@@ -4,7 +4,6 @@ from masknmf.arrays.array_interfaces import ArrayLike, TensorFlyWeight
 import torch
 from masknmf.arrays.array_utils import test_spatial_crop_effect, normalize_spatial_indexer
 
-
 class StandardCorrelationImages(ArrayLike):
 
     def __init__(self,
@@ -19,14 +18,16 @@ class StandardCorrelationImages(ArrayLike):
                                             'temporal_compressed',
                                             'temporal_demixed',
                                             'standard_correlation_image_mean',
-                                            'standard_correlation_image_normalizer'])
+                                            'standard_correlation_image_normalizer',
+                                            'factorized_background_term1',
+                                            'factorized_background_term2'])
 
         ## Caution: This tensor is "settable" (when you update self._temporal_demixed the correlation image dynamically changes).
         ## So the getter for should not just call flyweight.temporal_demixed, it should actually store its own field for this
         self._temporal_demixed = None
         self._temporal_demixed_mean = None
         self._temporal_demixed_centered_norm = None
-        self.temporal_demixed = flyweight.temporal_demixed
+        self.temporal_demixed = flyweight.temporal_demixed ##After this, the above private fields are guaranteed to not be None
         self._pixel_mat = torch.arange(self.shape[1]*self.shape[2], device=self.device, dtype=torch.long).reshape(
             self.shape[1], self.shape[2])
         self._ones_frames = torch.ones(
@@ -34,7 +35,6 @@ class StandardCorrelationImages(ArrayLike):
         )
 
         self._spatial_compressed_csr = self.spatial_compressed.cpu().to_sparse_csr()
-
 
     @classmethod
     def from_tensors(
@@ -45,6 +45,8 @@ class StandardCorrelationImages(ArrayLike):
         standard_correlation_image_mean: torch.Tensor,
         standard_correlation_image_normalizer: torch.Tensor,
         fov_dims: tuple[int, int],
+        factorized_background_term1: torch.Tensor | None = None,
+        factorized_background_term2: torch.Tensor | None = None,
     ):
         """
         Generates all the standard correlation images for the demixed data. It is more convenient to keep the
@@ -57,12 +59,18 @@ class StandardCorrelationImages(ArrayLike):
             standard_correlation_image_mean (torch.Tensor): shape (pixels), the mean of spatial_compressed times temporal_compressed
             standard_correlation_image_normalizer (torch.Tensor): shape (pixels), the pixelwise l2 norm of (spatial_compressed times temporal_compressed) - movie_mean
             fov_dims (tuple[int, int]): A (fov_height, fov_width) tuple describing spatial imaging dimensions
+            factorized_background_term1 (torch.Tensor | None): The term, f1, of the factorized background Uf1f2, or None if no background model used,
+                where U is spatial_compressed
+            factorized_background_term2 (torch.Tensor | None): The term, f2, of the factorized background Uf1f2, or None if no background model used,
+                where U is spatial_compressed
         """
         flyweight = TensorFlyWeight(spatial_compressed=spatial_compressed,
                                     temporal_compressed=temporal_compressed,
                                     temporal_demixed=temporal_demixed,
                                     standard_correlation_image_mean=standard_correlation_image_mean,
-                                    standard_correlation_image_normalizer=standard_correlation_image_normalizer)
+                                    standard_correlation_image_normalizer=standard_correlation_image_normalizer,
+                                    factorized_background_term1=factorized_background_term1,
+                                    factorized_background_term2=factorized_background_term2)
         return cls(flyweight,
                    fov_dims)
 
@@ -125,12 +133,23 @@ class StandardCorrelationImages(ArrayLike):
         return self.flyweight.temporal_compressed
 
     @property
+    def factorized_background_term1(self) -> torch.Tensor | None:
+        return self.flyweight.factorized_background_term1
+
+    @property
+    def factorized_background_term2(self) -> torch.Tensor | None:
+        return self.flyweight.factorized_background_term2
+
+    @property
     def standard_correlation_image_mean(self) -> torch.Tensor:
+        """Pixelwise mean of the movie the images correlate against (UV, or UV - U F1 F2 if a background is set)."""
         return self.flyweight.standard_correlation_image_mean
 
     @property
     def standard_correlation_image_normalizer(self) -> torch.Tensor:
+        """Pixelwise noise-adjusted centered norm of that movie. The flyweight always keeps the UV version."""
         return self.flyweight.standard_correlation_image_normalizer
+
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -161,13 +180,15 @@ class StandardCorrelationImages(ArrayLike):
         c_crop.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0) #In-place
 
         vc_crop = self.temporal_compressed @ c_crop
+        if self.factorized_background_term1 is not None and self.factorized_background_term2 is not None:
+            # (V - F1 F2) c~ without forming V - F1 F2: a rank-r correction
+            vc_crop.addmm_(self.factorized_background_term1, self.factorized_background_term2 @ c_crop, alpha=-1.0)
 
         spatial = normalize_spatial_indexer(item, self.shape[1:])
         if test_spatial_crop_effect(spatial, self.shape[1:]):
             pixel_space_crop = self._pixel_mat[spatial]
             u_indices = pixel_space_crop.flatten()
             u_crop = torch.index_select(self.spatial_compressed, 0, u_indices)
-            # mean_crop = torch.index_select(self.standard_correlation_image_mean, 0, u_indices)
             movie_normalizer_crop = torch.index_select(
                 self.standard_correlation_image_normalizer, 0, u_indices
             )

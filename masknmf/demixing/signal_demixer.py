@@ -523,43 +523,69 @@ def _compute_standard_correlation_image(
         temporal_compressed: torch.Tensor,
         temporal_demixed: torch.Tensor,
         fov_dims: tuple[int, int],
+        factorized_background_term1: torch.Tensor | None = None,
+        factorized_background_term2: torch.Tensor | None = None,
         noise_std: torch.Tensor | None = None,
-        compression_pixelwise_norms: torch.Tensor | None = None,
+        pixelwise_norms: torch.Tensor | None = None,
         pixel_batch_size: int = 1000,
         device: torch.device | str = "cpu",
 ) -> StandardCorrelationImages:
     """
-    Correlation image calculation using spatial_compressed, r, s, temporal_compressed
+    Construct the StandardCorrelationImages object describing correlation image between spatial component c_i and
+    either the compressed movie (spatial_compressed @ temporal_compressed) or the background subtracted compressed movie
+    (spatial_compressed @ temporal_compressed - spatial_compressed @ fluctuating_background_term1 @ fluctuating_background_term2)
 
     Args:
-        spatial_compressed (torch.sparse_coo_tensor): dims (num_pixels x compression_rank), where the FOV has d pixels
+        spatial_compressed (SparseCSRTensor): dims (num_pixels x compression_rank)
         temporal_compressed (torch.Tensor): dims (compression_rank, num_frames) The temporal basis of the compression decomposition
         temporal_demixed (torch.Tensor): shape (num_frames, num_signals). Temporal traces currently
             extracted
+        noise_std (torch.Tensor): The noise std image, used to compute a "robust" correlation threshold between
+            the compressed (or compressed - background) movie and the temporal_dexmixed, as though the movie is corrupted by noise
+        pixelwise_norms (torch.Tensor): The per-pixel norm of the compressed or compressed - background movie (depending on whether a background
+            term is provided
         fov_dims (tuple[int, int]): (fov_height, fov_width)
+        factorized_background_term1 (torch.Tensor | None): The term f1 in the background model, given by Uf1f2 where U = spatial_compressed
+        factorized_background_term2 (torch.Tensor | None): The term f2 in the background model, given by Uf1f2, where U = spatial_compressed
+        noise_std (torch.Tensor): A (fov_height, fov_width) or flattened (fov_height*fov_width) noise standard deviation image
+            Defaults to 0 if not provided
+        pixelwise_norms (torch.Tensor | None): The pixelwise L2 norm of the movie being used for the correlation calculation
+            Computed in this function if not provided
         pixel_batch_size (int): The number of full pixels we expand at any given time (num_pixels x num_frames) to avoid OOM errors
         device (torch.device | str): The device on which computations occur (given to pytorch to move tensors around).
 
     Returns:
         corr_array (StandardCorrelationImages): A FactorizedVideo object that can lazily compute correlation images.
     """
+    if factorized_background_term1 is not None and factorized_background_term2 is not None:
+        has_background = True
+    else:
+        has_background = False
+
     num_frames = temporal_compressed.shape[1]
     v_mean = torch.mean(temporal_compressed, dim=1, keepdim=True)
-    uv_mean = torch.sparse.mm(spatial_compressed, v_mean).squeeze(1)  # (pixels,)
+    movie_mean = torch.sparse.mm(spatial_compressed, v_mean)
+    if has_background:
+        movie_mean -= torch.sparse.mm(spatial_compressed, factorized_background_term1 @ torch.mean(factorized_background_term2, dim=1, keepdim=True))
+    movie_mean = movie_mean.squeeze(1)
 
-    if compression_pixelwise_norms is None:
-        # ||UV_i||^2, uncentered
+
+    if pixelwise_norms is None:
+        # The pixelwise squared l2 norm of the movie, which is either ||UV_i||^2 or ||UV - Uf1f2||^2
         norms_sq = torch.zeros(spatial_compressed.shape[0], device=device, dtype=temporal_compressed.dtype)
         for start in range(0, spatial_compressed.shape[0], pixel_batch_size):
             end = min(start + pixel_batch_size, spatial_compressed.shape[0])
             idx = torch.arange(start, end, device=device, dtype=torch.long)
-            uv_subset = torch.sparse.mm(csr_index_select_rows(spatial_compressed, idx), temporal_compressed)
-            norms_sq[start:end] = uv_subset.square().sum(dim=1)
+            u_subset = csr_index_select_rows(spatial_compressed, idx)
+            expanded_subset = torch.sparse.mm(u_subset, temporal_compressed)
+            if has_background:
+                expanded_subset -= torch.sparse.mm(u_subset, factorized_background_term1) @ factorized_background_term2
+            norms_sq[start:end] = expanded_subset.square().sum(dim=1)
     else:
-        norms_sq = compression_pixelwise_norms.reshape(-1).square()
+        norms_sq = pixelwise_norms.reshape(-1).square()
 
     # ||UV_i - m_i 1||^2 = ||UV_i||^2 - T m_i^2
-    meanzero_norms_sq = norms_sq - num_frames * uv_mean.square()
+    meanzero_norms_sq = norms_sq - num_frames * movie_mean.square()
     if noise_std is not None:
         meanzero_norms_sq += num_frames * noise_std.flatten().square()
     compression_meanzero_norms = torch.sqrt(meanzero_norms_sq.clamp_min(0))
@@ -568,9 +594,11 @@ def _compute_standard_correlation_image(
         spatial_compressed.to_sparse_coo(),
         temporal_compressed,
         temporal_demixed,
-        uv_mean,
+        movie_mean,
         compression_meanzero_norms,
         fov_dims,
+        factorized_background_term1=factorized_background_term1,
+        factorized_background_term2=factorized_background_term2
     )
     return corr_array
 
@@ -975,22 +1003,20 @@ def get_local_correlation_structure(
         indices_curr = indices_curr_2d.reshape(x_interval * y_interval,)
 
         u_sparse_crop = csr_index_select_rows(u_sparse, indices_curr)
-        Yd = torch.sparse.mm(u_sparse_crop, v).reshape(x_interval, y_interval, -1)
+        Yd = torch.sparse.mm(u_sparse_crop, v)
         if resid_flag:
             a_sparse_crop = csr_index_select_rows(a_csr, indices_curr) ##TODO: deal with just csr "a" tensor
-
-            ac_mov = torch.sparse.mm(a_sparse_crop, c.T).reshape(x_interval, y_interval, -1)
-            Yd -= ac_mov
+            Yd.addmm_(a_sparse_crop, c.T, alpha=-1)
 
         if background_flag:
-            background_subset = torch.sparse.mm(u_sparse_crop, fluctuating_background_term1) @ fluctuating_background_term2
-            background_subset = background_subset.reshape(x_interval, y_interval, -1)
-            Yd -= background_subset
+            background_subset_term1 = torch.sparse.mm(u_sparse_crop, fluctuating_background_term1)# fluctuating_background_term2
+            Yd.addmm_(background_subset_term1, fluctuating_background_term2, alpha=-1)
 
         if detrender is not None:
-            curr_height, curr_width, curr_frames = Yd.shape
-            Yd, _ = detrender(Yd.reshape(curr_height * curr_width, curr_frames).T) #frames x pixels
-            Yd = Yd.T.reshape(curr_height, curr_width, curr_frames)
+            Yd, _ = detrender(Yd.T) #frames x pixels
+            Yd = Yd.T #(pixels x frames) again
+
+        Yd = Yd.reshape(x_interval, y_interval, -1)
 
         point1_curr, point2_curr, rho_curr = neighbor_correlations(Yd, indices_curr_2d, robust_corr_values, th,
                                                                    sign=sign, tol=tol)
@@ -1193,7 +1219,6 @@ def spatial_temporal_ini_uv(
 def delete_comp(
         spatial_components,
         temporal_components,
-        standard_correlation_image: StandardCorrelationImages,
         spatial_masks,
         components_to_delete,
         reasoning_message,
@@ -1206,51 +1231,30 @@ def delete_comp(
         spatial_components (torch.sparse_coo_tensor): Dimensions (d, K), d = number of pixels in movie,
             K = number of neurons
         temporal_components (torch.Tensor): Dimensions (T, K), K = number of neurons in movie
-        standard_correlation_image (StandardCorrelationImages): Dimensions (d, K). d = number of pixels in movie, K = number of neurons
         spatial_masks (torch.sparse_coo_tensor): Dimensions (d, K). Dtype bool. d = number of pixels in movie, K = number of neurons
         components_to_delete (torch.tensor): 1D tensor indicating which components to delete
         reasoning_message (str): An option to provide a reason for why deletion is happening
-        plot_en (bool): Indicates whether plotting is enabled
+        plot_en (bool): Unused; kept so callers need not change. The correlation images it plotted are no longer passed in
     Returns:
         tuple: A tuple containing the following elements:
             - spatial_components (torch.sparse_coo_tensor): Updated sparse tensor of dimensions (d, K')
               containing the spatial components after deletion, where K' is the new number of remaining neurons.
             - temporal_components (torch.Tensor): Updated tensor of dimensions (T, K')
               containing the temporal components after deletion.
-            - standard_correlation_image (StandardCorrelationImages): Updated array of dimensions (d, K')
-              containing the standard correlation images after deletion.
             - spatial_masks (torch.sparse_coo_tensor): Updated sparse tensor of dimensions (d, K')
               containing the spatial masks after deletion.
     """
     logger.debug(reasoning_message)
-    pos = torch.nonzero(components_to_delete)[:, 0]
     neg = torch.nonzero(components_to_delete == 0)[:, 0]
     if int(torch.sum(components_to_delete).cpu()) == spatial_components.shape[1]:
         raise ValueError("All Components are slated to be deleted")
 
-    pos_for_cpu = pos.cpu().numpy()
-
-    if plot_en:
-        corr_values = standard_correlation_image[pos_for_cpu].cpu().numpy()
-        if corr_values.ndim < standard_correlation_image.ndim:
-            corr_values = np.expand_dims(corr_values, 0)
-        a_used = spatial_components.cpu().to_dense().numpy()
-        spatial_comp_plot(
-            a_used[:, pos_for_cpu],
-            corr_values,
-            ini=False,
-        )
-
-    standard_correlation_image.temporal_demixed = torch.index_select(
-        standard_correlation_image.temporal_demixed, 1, neg
-    )
     spatial_masks = csr_index_select_cols(spatial_masks, neg)
     spatial_components = csr_index_select_cols(spatial_components, neg)
     temporal_components = torch.index_select(temporal_components, 1, neg)
     return (
         spatial_components,
         temporal_components,
-        standard_correlation_image,
         spatial_masks,
     )
 
@@ -2465,6 +2469,8 @@ class InitializingState(SignalProcessingState):
             frame_batch_size: int = 2000,
             factorized_ring_term: tuple[torch.Tensor, torch.Tensor] | None = None,
             robust_noise_term: float = None,
+            curr_corr_image: torch.Tensor | None = None,
+            mad_threshold: float | None = None
     ):
         self.shape = pmd_arr.shape[1], pmd_arr.shape[2], pmd_arr.shape[0] #height, width, frames
         pixel_batch_size = pixel_batch_size_from_frame_batch_size(self.fov_height, self.fov_width, self.num_frames, frame_batch_size)
@@ -2487,12 +2493,10 @@ class InitializingState(SignalProcessingState):
             else (factorized_ring_term[0].to(self.device), factorized_ring_term[1].to(self.device))
         )
 
-        if robust_noise_term is None:
+        if robust_noise_term is None or self.factorized_ring_term is not None:
             self.robust_noise_term = self._sketch_robust_variance_term()
         else:
             self.robust_noise_term = robust_noise_term
-
-
 
         self._init_results = None
 
@@ -2508,7 +2512,16 @@ class InitializingState(SignalProcessingState):
 
         self._results = None
 
-        self._th = None
+        self._th = mad_threshold
+
+        if curr_corr_image is not None:
+            if not (curr_corr_image.shape[0] == self.fov_height and curr_corr_image.shape[1] == self.fov_width):
+                raise ValueError(f"The input correlation image has shape {curr_corr_image.shape} but the data fov has shape"
+                                 f"{self.fov_height},{self.fov_width}")
+            self._curr_corr_image = curr_corr_image
+        else:
+            self._curr_corr_image = None
+
 
 
     def _sketch_robust_variance_term(self, num_frames: int = 5000):
@@ -2625,10 +2638,19 @@ class InitializingState(SignalProcessingState):
             text (bool): If plotting the superpixel image, this determines whether we assign numbers to the superpixels.
             plot_en (bool): Used for debugging; whether to plot the superpixels and pure superpixel plots.
         """
-        if mad_threshold != self._th:
+        if mad_threshold != self._th or self._curr_corr_image is None:
             logger.debug(
                 f"Computing correlation data structure with MAD threshold  {mad_threshold}"
             )
+
+            if self.factorized_ring_term is None or torch.count_nonzero(self.factorized_ring_term[0]) == 0:
+                factorized_term1 = None
+            else:
+                factorized_term1 = self.factorized_ring_term[0]
+            if self.factorized_ring_term is None or torch.count_nonzero(self.factorized_ring_term[1]) == 0:
+                factorized_term2 = None
+            else:
+                factorized_term2 = self.factorized_ring_term[1]
 
             (
                 self._curr_corr_image
@@ -2641,8 +2663,8 @@ class InitializingState(SignalProcessingState):
                 batch_size=self.pixel_batch_size,
                 a=self.a,
                 c=self.c,
-                fluctuating_background_term1=self.factorized_ring_term[0] if self.factorized_ring_term is not None else None,
-                fluctuating_background_term2=self.factorized_ring_term[1] if self.factorized_ring_term is not None else None,
+                fluctuating_background_term1=factorized_term1,
+                fluctuating_background_term2=factorized_term2,
                 detrender=detrender,
                 sign = sign
             )
@@ -2860,17 +2882,22 @@ class DemixingState(SignalProcessingState):
             self._validate_factorized_ring_term()
             self.background_rank = factorized_ring_term[0].shape[1]
             logger.debug(f"Background from previous iteration {self.background_rank}")
-        self.factorized_ring_term = None
+
 
         #Run after factorized ring term has been initialized
         self.robust_noise_term, self.compression_pixelwise_norms = self._sketch_robust_variance_term()
         self.compression_pixelwise_norms = self.compression_pixelwise_norms.reshape(-1)
+
+        ## We want to estimate a new ring model over each NMF pass
+        self.factorized_ring_term = None
 
 
         self.W = None
 
         self.a_summand = torch.ones((self.fov_height * self.fov_width, 1)).to(self.device)
         self.blocks = None
+        self._mad_threshold = 1
+        self._curr_corr_image = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -2888,15 +2915,30 @@ class DemixingState(SignalProcessingState):
     def num_frames(self) -> int:
         return self.shape[2]
 
+    @staticmethod
+    def _robust_noise_term_from_standard_deviation(per_pixel_std: torch.Tensor, quantile:float=0.1):
+        baseline = torch.quantile(per_pixel_std.flatten(), quantile)
+        logger.debug(f"baseline is {baseline}")
+        noise_std_term = torch.ones_like(per_pixel_std) * baseline
+        return noise_std_term
+
+
     def _sketch_robust_variance_term(self, num_frames: int = 5000):
         """
-        Estimate the pixelwise variance of the data
-        :return:
+        This routine computes two values used in many locations of the demixer:
+        (1) A "noise standard deviation" term. Idea: compression smooths adjacent pixels; for dim pixels this will
+            raise their correlation. So we compute all pixel correlation as though every pixel has been corrupted by noise with
+            a fixed noise standard deviation.
+        (2) A pixelwise L2 norm
         """
         num_iters = math.ceil(self.spatial_compressed.shape[0] / self.pixel_batch_size)
         sq_cumulator = torch.zeros(self.spatial_compressed.shape[0], device=self.device)
         mean_cumulator = torch.zeros(self.spatial_compressed.shape[0], device=self.device)
         compression_pixelwise_norms = torch.zeros_like(sq_cumulator)
+        if torch.count_nonzero(self._factorized_ring_term_init[0]) == 0 and torch.count_nonzero(self._factorized_ring_term_init[1]) == 0:
+            background_exists = False
+        else:
+            background_exists = True
 
         for k in range(num_iters):
             start = k * self.pixel_batch_size
@@ -2905,19 +2947,58 @@ class DemixingState(SignalProcessingState):
             u_subset = csr_index_select_rows(self.spatial_compressed, idx)
             curr_subset = torch.sparse.mm(u_subset, self.temporal_compressed)
             compression_pixelwise_norms[start:end] = torch.linalg.norm(curr_subset, dim=1)
-            if self.factorized_ring_term is not None:
-                curr_subset -= (torch.sparse.mm(u_subset, self.factorized_ring_term[0]) @ self.factorized_ring_term[1])
+            if background_exists:
+                curr_subset -= (torch.sparse.mm(u_subset, self._factorized_ring_term_init[0]) @ self._factorized_ring_term_init[1])
             sq_cumulator[start:end] += torch.sum(curr_subset ** 2, dim=1) / self.num_frames
             mean_cumulator[start:end] = torch.sum(curr_subset, dim=1) / self.num_frames
 
         relu_fn = torch.nn.ReLU()
         variance_cumulator = relu_fn(sq_cumulator - mean_cumulator**2)
         variance_cumulator = torch.sqrt(variance_cumulator)
-        baseline = torch.quantile(variance_cumulator.flatten(), 0.1)
-        logger.debug(f"baseline is {baseline}")
 
-        output = torch.ones_like(variance_cumulator) * baseline
+        output = self._robust_noise_term_from_standard_deviation(variance_cumulator)
         return output.reshape(self.fov_height, self.fov_width), compression_pixelwise_norms.reshape(self.fov_height, self.fov_width)
+
+    def update_robust_noise_term(self):
+        """
+        Update the robust noise term when the background term has changed
+        Computes the variance of (UV - Uf1f2) where Uf1f2 is the fluctuating background estimate
+
+        We need to compute diag(UVV^TU^T) - 2*diag(UVf2^tf1^tU^t) + Uf1f2f2^Tf1^T
+
+        This routine is only run with the DemixingState.demix() function, and it assumes that a pixelwise_norm image exists
+        (this is equal to diag(UVV^tU^t), a 1D vectorized image in C order).
+        """
+        num_frames = self.num_frames
+
+        new_pixelwise_norm = torch.square(self.compression_pixelwise_norms.clone())[..., None] / num_frames
+        f1, f2 = self.factorized_ring_term[0], self.factorized_ring_term[1]
+        background_rank = f1.shape[1]
+        num_iters = math.ceil(background_rank / self.frame_batch_size) ## This is the background rank
+
+        ## Step 1: Compute mean of this residual image
+        mean_right_term = torch.mean(self.temporal_compressed, dim=1, keepdim=True) - f1 @ torch.mean(f2, dim=1, keepdim=True)
+        mean = torch.sparse.mm(self.spatial_compressed, mean_right_term)
+
+        for k in range(num_iters):
+            start_idx = k * self.frame_batch_size
+            end_idx = min(background_rank, start_idx + self.frame_batch_size)
+            curr_v_f2t= self.temporal_compressed @ f2[start_idx:end_idx, :].T
+            curr_uv_f2t = torch.sparse.mm(self.spatial_compressed, curr_v_f2t)
+            curr_uf1 = torch.sparse.mm(self.spatial_compressed, f1[:, start_idx:end_idx])
+            curr_uf1f2f2t = torch.sparse.mm(self.spatial_compressed, f1@(f2@f2.T[:, start_idx:end_idx]))
+            new_pixelwise_norm += -2 * torch.sum(curr_uv_f2t * curr_uf1, dim=1, keepdim=True)/num_frames
+            new_pixelwise_norm += torch.sum(curr_uf1 * curr_uf1f2f2t, dim=1, keepdim=True)/num_frames
+
+        movie_pixelwise_norm = new_pixelwise_norm * num_frames
+        movie_pixelwise_norm = torch.sqrt(movie_pixelwise_norm.clamp(0))
+        per_pixel_variance = new_pixelwise_norm - torch.square(mean)
+        relu_fn = torch.nn.ReLU()
+        movie_std = relu_fn(per_pixel_variance)
+        movie_std = torch.sqrt(movie_std)
+
+        robust_noise_term = self._robust_noise_term_from_standard_deviation(movie_std).reshape(self.fov_height, self.fov_width)
+        return robust_noise_term, movie_pixelwise_norm.reshape(self.fov_height, self.fov_width)
 
     @property
     def state_description(self):
@@ -2944,6 +3025,10 @@ class DemixingState(SignalProcessingState):
                 "Results do not exist. Run demixing signals before moving to next step."
             )
         else:
+            ring = self.factorized_ring_term
+            ring_nonzero = torch.count_nonzero(ring[0]) > 0 and torch.count_nonzero(ring[1]) > 0
+            reuse_image = carry_background or not ring_nonzero
+
             if carry_background:
                 background_term = self.factorized_ring_term
             else:
@@ -2955,7 +3040,9 @@ class DemixingState(SignalProcessingState):
                 self.c,
                 frame_batch_size=self.frame_batch_size,
                 factorized_ring_term=background_term,
-                robust_noise_term=self.robust_noise_term
+                robust_noise_term=self.robust_noise_term,
+                curr_corr_image=self._curr_corr_image if reuse_image else None,
+                mad_threshold=self._mad_threshold if reuse_image else None,
             )
             logger.debug("Now in the initialization state")
 
@@ -2984,6 +3071,7 @@ class DemixingState(SignalProcessingState):
         self._factorized_ring_term_init[0].clone(), self._factorized_ring_term_init[1].clone())
 
         self._uv_norms = None
+        self._curr_corr_image = None
 
 
     def _validate_factorized_ring_term(self):
@@ -3006,7 +3094,7 @@ class DemixingState(SignalProcessingState):
             (self.shape[0], self.shape[1]),
             noise_std=self.robust_noise_term,
             pixel_batch_size=self.pixel_batch_size,
-            compression_pixelwise_norms=self.compression_pixelwise_norms,
+            pixelwise_norms=self.compression_pixelwise_norms,
             device=self.device,
         )
 
@@ -3179,11 +3267,14 @@ class DemixingState(SignalProcessingState):
                                     v_bkgd.shape[0],
                                     device=self.device,
                                     dtype=v_bkgd.dtype)
+        v_f2t = torch.empty(self.temporal_compressed.shape[0], v_bkgd.shape[0],
+                            device=self.device, dtype=v_bkgd.dtype)  # V F2^T, reused by the merge correlation images
         for k in range(num_iters):
             start = k * self.frame_batch_size
             end = min(start + self.frame_batch_size, v_bkgd.shape[0])
             v_bkgd_curr = v_bkgd[start:end, :].T
-            output = torch.sparse.mm(self.spatial_compressed, self.temporal_compressed @ v_bkgd_curr)
+            v_f2t[:, start:end] = self.temporal_compressed @ v_bkgd_curr
+            output = torch.sparse.mm(self.spatial_compressed, v_f2t[:, start:end])
             output.addmm_(self.a, self.c.T @ v_bkgd_curr, alpha=-1)
             output.addr_(self.b[:, 0], v_bkgd_curr.sum(dim=0), alpha=-1)
             output = torch.sparse.mm(self.spatial_compressed_local_projector, output)
@@ -3213,12 +3304,10 @@ class DemixingState(SignalProcessingState):
             (
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
             ) = delete_comp(
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
                 temp,
                 "zero a!",
@@ -3251,12 +3340,10 @@ class DemixingState(SignalProcessingState):
             (
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
             ) = delete_comp(
                 self.a,
                 self.c,
-                self.standard_correlation_image,
                 self.mask_ab,
                 temp,
                 "zero c!",
@@ -3531,6 +3618,7 @@ class DemixingState(SignalProcessingState):
         self.update_hals_scheduler()
         logger.debug(f"despeckle: footprint support went from {num_before} to {int(self.a._nnz())} pixels")
 
+
     def merge_signals(self, merge_corr_thr, merge_overlap_thr, plot_en):
         (
             self.a,
@@ -3686,7 +3774,20 @@ class DemixingState(SignalProcessingState):
 
             if update_frequency and ((iters + 1) % update_frequency == 0):
                 ##First: Compute correlation images
-                self.standard_correlation_image.temporal_demixed = self.c
+                if background_enabled:
+                    self.robust_noise_term, current_pixelwise_norm = self.update_robust_noise_term()
+                    self.standard_correlation_image = _compute_standard_correlation_image(self.spatial_compressed,
+                                                                                          self.temporal_compressed,
+                                                                                          self.c,
+                                                                                          (self.fov_height, self.fov_width),
+                                                                                          factorized_background_term1=self.factorized_ring_term[0],
+                                                                                          factorized_background_term2=self.factorized_ring_term[1],
+                                                                                          noise_std=self.robust_noise_term,
+                                                                                          pixelwise_norms=current_pixelwise_norm,
+                                                                                          pixel_batch_size=self.pixel_batch_size
+                                                                                          )
+                else:
+                    self.standard_correlation_image.temporal_demixed = self.c
 
                 # Merge signals as needed and update the scheduler
                 original_shape = self.a.shape[1]
@@ -3725,34 +3826,39 @@ class DemixingState(SignalProcessingState):
             self.temporal_update(denoise=False, plot_en=plot_en, c_nonneg=False)
 
         ## Finally reassign any signal from the background that belongs to sources:
-        if self.factorized_ring_term is not None and reassign_background:
+        if torch.count_nonzero(self.factorized_ring_term[0]) > 0 and torch.count_nonzero(self.factorized_ring_term[1]) > 0 and reassign_background:
             _, c_diff = self.reassign_background_to_signal(max(1, ring_radius // 2), c_nonneg=False) #This adds/subtracts signal back to "c"
             self.factorized_ring_term = self.apply_reassignment_background_term(c_diff)
-
-
+            self.robust_noise_term, current_pixelwise_norm = self.update_robust_noise_term()
+            self.standard_correlation_image = _compute_standard_correlation_image(self.spatial_compressed,
+                                                                                  self.temporal_compressed,
+                                                                                  self.c,
+                                                                                  (self.fov_height, self.fov_width),
+                                                                                  factorized_background_term1=
+                                                                                  self.factorized_ring_term[0],
+                                                                                  factorized_background_term2=
+                                                                                  self.factorized_ring_term[1],
+                                                                                  noise_std=self.robust_noise_term,
+                                                                                  pixelwise_norms=current_pixelwise_norm,
+                                                                                  pixel_batch_size=self.pixel_batch_size
+                                                                                  )
         self.standard_correlation_image.temporal_demixed = self.c
         self.compute_residual_correlation_image()
-        background_to_signal_correlation_image = _compute_standard_correlation_image(self.spatial_compressed,
-                                                                                     self.factorized_ring_term[0] @
-                                                                                     self.factorized_ring_term[1],
-                                                                                     self.c,
-                                                                                     (self.fov_height, self.fov_width),
-                                                                                     pixel_batch_size=self.pixel_batch_size,
-                                                                                     device=self.device)
 
+        self._mad_threshold = 1
         (
             self._curr_corr_image
         ) = get_local_correlation_structure(
             self.spatial_compressed,
             self.temporal_compressed,
             self.shape,
-            1,
+            self._mad_threshold,
             self.robust_noise_term,
             batch_size=self.pixel_batch_size,
             a=self.a,
             c=self.c,
-            fluctuating_background_term1=self.factorized_ring_term[0] if self.factorized_ring_term is not None else None,
-            fluctuating_background_term2=self.factorized_ring_term[1] if self.factorized_ring_term is not None else None,
+            fluctuating_background_term1=self.factorized_ring_term[0] if torch.count_nonzero(self.factorized_ring_term[0]) > 0 else None,
+            fluctuating_background_term2=self.factorized_ring_term[1] if torch.count_nonzero(self.factorized_ring_term[1]) > 0 else None,
             detrender=self.detrender,
             sign=sign
         )
@@ -3771,15 +3877,15 @@ class DemixingState(SignalProcessingState):
             factorized_background_term1= self.factorized_ring_term[0],
             factorized_background_term2= self.factorized_ring_term[1],
             static_baseline = self.b.squeeze(),
-            standard_correlation_image_mean=self.standard_correlation_image.standard_correlation_image_mean,
-            standard_correlation_image_normalizer=self.standard_correlation_image.standard_correlation_image_normalizer,
+            # the UV statistics: exported results rebuild these images from UV, whatever background merging used
+            standard_correlation_image_mean=self.standard_correlation_image.flyweight.standard_correlation_image_mean,
+            standard_correlation_image_normalizer=self.standard_correlation_image.flyweight.standard_correlation_image_normalizer,
             residual_correlation_image_support_values=self.residual_correlation_image.residual_correlation_image_support_values,
             residual_correlation_image_mean=self.residual_correlation_image.residual_correlation_image_mean,
             residual_correlation_image_normalizer=self.residual_correlation_image.residual_correlation_image_normalizer,
-            background_correlation_image_mean=background_to_signal_correlation_image.standard_correlation_image_mean,
-            background_correlation_image_normalizer=background_to_signal_correlation_image.standard_correlation_image_normalizer,
+            background_correlation_image_mean=None,#background_to_signal_correlation_image.standard_correlation_image_mean,
+            background_correlation_image_normalizer=None, #background_to_signal_correlation_image.standard_correlation_image_normalizer,
             global_residual_correlation_image=torch.from_numpy(self._curr_corr_image),
             device="cpu",
         )
-
         return self.results
