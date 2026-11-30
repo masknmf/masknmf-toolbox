@@ -1234,36 +1234,20 @@ def delete_comp(
         spatial_masks (torch.sparse_coo_tensor): Dimensions (d, K). Dtype bool. d = number of pixels in movie, K = number of neurons
         components_to_delete (torch.tensor): 1D tensor indicating which components to delete
         reasoning_message (str): An option to provide a reason for why deletion is happening
-        plot_en (bool): Indicates whether plotting is enabled
+        plot_en (bool): Unused; kept so callers need not change. The correlation images it plotted are no longer passed in
     Returns:
         tuple: A tuple containing the following elements:
             - spatial_components (torch.sparse_coo_tensor): Updated sparse tensor of dimensions (d, K')
               containing the spatial components after deletion, where K' is the new number of remaining neurons.
             - temporal_components (torch.Tensor): Updated tensor of dimensions (T, K')
               containing the temporal components after deletion.
-            - standard_correlation_image (StandardCorrelationImages): Updated array of dimensions (d, K')
-              containing the standard correlation images after deletion.
             - spatial_masks (torch.sparse_coo_tensor): Updated sparse tensor of dimensions (d, K')
               containing the spatial masks after deletion.
     """
     logger.debug(reasoning_message)
-    pos = torch.nonzero(components_to_delete)[:, 0]
     neg = torch.nonzero(components_to_delete == 0)[:, 0]
     if int(torch.sum(components_to_delete).cpu()) == spatial_components.shape[1]:
         raise ValueError("All Components are slated to be deleted")
-
-    pos_for_cpu = pos.cpu().numpy()
-
-    if plot_en:
-        corr_values = standard_correlation_image[pos_for_cpu].cpu().numpy()
-        if corr_values.ndim < standard_correlation_image.ndim:
-            corr_values = np.expand_dims(corr_values, 0)
-        a_used = spatial_components.cpu().to_dense().numpy()
-        spatial_comp_plot(
-            a_used[:, pos_for_cpu],
-            corr_values,
-            ini=False,
-        )
 
     spatial_masks = csr_index_select_cols(spatial_masks, neg)
     spatial_components = csr_index_select_cols(spatial_components, neg)
@@ -3675,7 +3659,6 @@ class DemixingState(SignalProcessingState):
             speckle_rel_threshold: float = 0.1,
             final_refit_radius: int = 0,
             final_refit_iters: int = 0,
-            merge_background_subtracted: bool = True,
     ):
         """
         Function for computing background, spatial and temporal components of neurons. Uses HALS updates to iteratively
@@ -3701,8 +3684,6 @@ class DemixingState(SignalProcessingState):
                 to be merged.
             update_frequency (int): Determines how frequently we perform  spatial support updates and delete and merge
                 neural signal estimates. For example, the default value of 4 means every 4 HALS iterations, we perform this step.
-            merge_background_subtracted (bool): Merge on correlation images of the movie minus the current fluctuating
-                background (UV - U F1 F2) instead of UV. Matters when the background dominates the pixel variance (1p).
             c_nonneg (bool): Indicates whether the temporal estimates are allowed to be negative;
                 this is useful for e.g. in voltage imaging.
             denoise (list | bool): Indicates whether to run a denoiser at each HALS iteration on the temporal traces.
