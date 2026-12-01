@@ -43,9 +43,11 @@ def _tuned_by_hand(filtered, unfiltered):
 
 
 def _with_final_refit(filtered, unfiltered):
-    """Every pass ends by growing its supports 3 px and refitting 10 times, so overlapping somata share pixels."""
+    """Every pass ends by growing its supports 3 px and refitting 10 times, so overlapping somata share pixels, and
+    its support fraction ends at 0.6 (it was 0.7 in the filtered passes and 0.8 in the first unfiltered pass)."""
     def refit(p):
-        return SinglepassDemixingConfig(p.InitConfig, replace(p.NMFConfig, final_refit_radius=3, final_refit_iters=10))
+        return SinglepassDemixingConfig(p.InitConfig, replace(p.NMFConfig, final_refit_radius=3, final_refit_iters=10,
+                                                              support_threshold=(0.95, 0.6)))
     return (MultipassDemixingConfig([refit(p) for p in filtered.DemixingConfigs]),
             MultipassDemixingConfig([refit(p) for p in unfiltered.DemixingConfigs]))
 
@@ -68,6 +70,7 @@ def test_pipeline_reports_the_tuned_settings():
                for p in pipeline.demixing_passes())
     assert all(p.NMFConfig.final_refit_radius == 3 and p.NMFConfig.final_refit_iters == 10
                for p in pipeline.demixing_passes())
+    assert all(p.NMFConfig.support_threshold == (0.95, 0.6) for p in pipeline.demixing_passes())
 
 
 def test_setting_cell_radius_10_changes_nothing():
