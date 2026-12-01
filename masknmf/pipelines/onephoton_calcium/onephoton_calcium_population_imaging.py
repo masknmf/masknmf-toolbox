@@ -65,8 +65,11 @@ class OnePhotonCalciumPipeline(BasePipeline):
         and five on the unfiltered data. The unfiltered passes find signals at correlation thresholds 0.8, 0.6, 0.6,
         0.6, 0.6; the first starts from the filtered results, the later ones carry the background over. Every pass
         uses a ring radius of 21 (2 * cell_radius + 1), min_brightness 0.5, merge_threshold 0.8 and
-        deletion_threshold -1 (no deletions by residual correlation). Demixing passes get the run's spline detrender,
-        built from its frame rate. For cells of another size set pipeline.cell_radius.
+        deletion_threshold -1 (no deletions by residual correlation). Every pass ends with the final refit
+        (final_refit_radius 3, final_refit_iters 10): the support updates give a pixel shared by two somata to one
+        of them, and the other's share of it otherwise stays in the residual, where the next pass makes a component
+        of it. Demixing passes get the run's spline detrender, built from its frame rate. For cells of another size
+        set pipeline.cell_radius.
         """
         default_sign = "positive" #Otherwise unconstrained or negative
         cell_radius = 10
@@ -74,6 +77,8 @@ class OnePhotonCalciumPipeline(BasePipeline):
         min_brightness = 0.5
         merge_threshold = 0.8
         deletion_threshold = -1  # correlations are >= -1, so no signal is deleted by the residual correlation test
+        final_refit_radius = 3  # after each pass's last iteration, grow every support by 3 px with no correlation test
+        final_refit_iters = 10  # and refit on the grown supports, so overlapping somata share their border pixels
 
         filtered_passes = []
         for i in range(2):
@@ -86,6 +91,8 @@ class OnePhotonCalciumPipeline(BasePipeline):
                                  min_brightness=min_brightness,
                                  merge_threshold=merge_threshold,
                                  deletion_threshold=deletion_threshold,
+                                 final_refit_radius=final_refit_radius,
+                                 final_refit_iters=final_refit_iters,
                                  sign=default_sign)
             filtered_passes.append(SinglepassDemixingConfig(init_conf, nmf_conf))
 
@@ -103,6 +110,8 @@ class OnePhotonCalciumPipeline(BasePipeline):
                       min_brightness=min_brightness,
                       merge_threshold=merge_threshold,
                       deletion_threshold=deletion_threshold,
+                      final_refit_radius=final_refit_radius,
+                      final_refit_iters=final_refit_iters,
                       sign=default_sign)
         )]
         for corr in (0.6, 0.6, 0.6, 0.6):
@@ -122,6 +131,8 @@ class OnePhotonCalciumPipeline(BasePipeline):
                           min_brightness=min_brightness,
                           merge_threshold=merge_threshold,
                           deletion_threshold=deletion_threshold,
+                          final_refit_radius=final_refit_radius,
+                          final_refit_iters=final_refit_iters,
                           sign=default_sign)
             ))
 
