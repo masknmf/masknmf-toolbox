@@ -704,10 +704,12 @@ class BasePipeline(ABC):
         for p in self.demixing_passes():
             p.NMFConfig.ring_radius = 2 * value + 1
             p.NMFConfig.background_downsampling_factor = max(p.NMFConfig.background_downsampling_factor, 2 * value)
+            if isinstance(p.InitConfig, SuperpixelInitConfig):
+                p.InitConfig.min_peak_distance = max(3, value // 2)
         self.mark_demixing_configs_given()
 
     def mark_demixing_configs_given(self):
-        """Add the demixing configs to configs_given; a resumed run replaces every config not in it with the earlier run's."""
+        """Add the demixing configs to configs_given; a resumed run replaces every config not in it with the earlier run's"""
         configs_changed = self.demixing_configs if isinstance(self.demixing_configs, list) else [self.demixing_configs]
         for name in self.default_configs():
             if any(getattr(self, name) is config for config in configs_changed if not isinstance(config, str)):
