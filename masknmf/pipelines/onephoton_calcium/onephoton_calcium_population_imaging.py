@@ -73,11 +73,13 @@ class OnePhotonCalciumPipeline(BasePipeline):
         ring_radius = 2 * cell_radius + 1
         min_brightness = 0.5
         merge_threshold = 0.8
+        min_peak_distance = max(cell_radius // 2, 3)
         deletion_threshold = -1  # correlations are >= -1, so no signal is deleted by the residual correlation test
+        filter_sigma = float(cell_radius)
 
         filtered_passes = []
         for i in range(2):
-            init_conf = SuperpixelInitConfig(mad_correlation_threshold=0.8, min_peak_distance=10, mad_threshold=1,
+            init_conf = SuperpixelInitConfig(mad_correlation_threshold=0.8, min_peak_distance=min_peak_distance, mad_threshold=1,
                                                residual_threshold=0.3, patch_size=(50,50), sign=default_sign)
             nmf_conf = NMFConfig(maxiter=40,
                                  support_threshold=(0.95,0.7),
@@ -90,32 +92,17 @@ class OnePhotonCalciumPipeline(BasePipeline):
             filtered_passes.append(SinglepassDemixingConfig(init_conf, nmf_conf))
 
         # the init of the first unfiltered pass is replaced by the filtered results in run()
-        unfiltered_passes = [SinglepassDemixingConfig(
-            SuperpixelInitConfig(mad_correlation_threshold=0.8,
-                                 min_peak_distance=10,
-                                 patch_size=(50, 50),
-                                 sign=default_sign),
-            NMFConfig(maxiter=40,
-                      support_threshold=(0.95, 0.8),
-                      ring_model_start_pt=0,
-                      ring_radius=ring_radius,
-                      background_downsampling_factor=50,
-                      min_brightness=min_brightness,
-                      merge_threshold=merge_threshold,
-                      deletion_threshold=deletion_threshold,
-                      sign=default_sign)
-        )]
-        for corr in (0.6, 0.6, 0.6, 0.6):
-            unfiltered_passes.append(SinglepassDemixingConfig(
+        unfiltered_passes = []
+        for corr in (0.8, 0.8, 0.6):
+            current_pass = SinglepassDemixingConfig(
                 SuperpixelInitConfig(mad_correlation_threshold=corr,
-                                     min_peak_distance=10,
+                                     min_peak_distance=min_peak_distance,
                                      mad_threshold=1,
                                      residual_threshold=0.3,
                                      patch_size=(40, 40),
-                                     carry_background=True,
                                      sign=default_sign),
                 NMFConfig(maxiter=40,
-                          support_threshold=(0.95, corr),
+                          support_threshold=(0.95, 0.6),
                           ring_model_start_pt=0,
                           ring_radius=ring_radius,
                           background_downsampling_factor=50,
@@ -123,7 +110,8 @@ class OnePhotonCalciumPipeline(BasePipeline):
                           merge_threshold=merge_threshold,
                           deletion_threshold=deletion_threshold,
                           sign=default_sign)
-            ))
+            )
+            unfiltered_passes.append(current_pass)
 
         return {'motion_correct_config': PiecewiseRigidMotionCorrectionConfig(minimum_patch_sizes=(100, 100),
                                                                               overlaps=(30, 30),
@@ -132,7 +120,7 @@ class OnePhotonCalciumPipeline(BasePipeline):
                 'motion_correct_filter_config': SpatialHighpassMotionCorrectionConfig(reference_highpass_sigma=5.0),
                 'compress_config': CompressDenoiseConfig(block_sizes=(32, 32)),
                 'global_filter_config': GlobalSignalFilterConfig(rank=20),
-                'spatial_highpass_config': SpatialHighpassConfig(filter_sigma=5.0),
+                'spatial_highpass_config': SpatialHighpassConfig(filter_sigma=filter_sigma),
                 'filtered_demixing_config': MultipassDemixingConfig(filtered_passes),
                 'unfiltered_demixing_config': MultipassDemixingConfig(unfiltered_passes)}
 
@@ -156,6 +144,16 @@ class OnePhotonCalciumPipeline(BasePipeline):
     def demixing_configs(self) -> list[SinglepassDemixingConfig | MultipassDemixingConfig]:
         return [self.filtered_demixing_config, self.unfiltered_demixing_config]
 
+    @property
+    def cell_radius(self):
+        return super().cell_radius
+
+    @cell_radius.setter
+    def cell_radius(self, value: int):
+        BasePipeline.cell_radius.fset(self, value)
+        self.motion_correct_filter_config.reference_highpass_sigma = float(value)
+        self.spatial_highpass_config.filter_sigma = float(value)
+        self.configs_given.update({"motion_correct_filter_config", "spatial_highpass_config"})
 
     def run(self,
             data: np.ndarray | ArrayLike | None,

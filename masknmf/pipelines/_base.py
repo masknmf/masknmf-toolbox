@@ -704,6 +704,8 @@ class BasePipeline(ABC):
         for p in self.demixing_passes():
             p.NMFConfig.ring_radius = 2 * value + 1
             p.NMFConfig.background_downsampling_factor = max(p.NMFConfig.background_downsampling_factor, 2 * value)
+            if isinstance(p.InitConfig, SuperpixelInitConfig):
+                p.InitConfig.min_peak_distance = max(3, value // 2)
         self.mark_demixing_configs_given()
 
     def mark_demixing_configs_given(self):
