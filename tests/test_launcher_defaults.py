@@ -209,12 +209,17 @@ def test_resets_restore_the_defaults():
 
 def test_cell_radius_rewrites_the_demixing_passes_the_window_shows():
     window = launcher.Launcher(slug_initial="one-photon-calcium")
-    window.parameters.set_meta_parameter(name="cell_radius", value=8)
     passes = [p for name in ("filtered_demixing_config", "unfiltered_demixing_config")
               for p in window.values[name].DemixingConfigs]
-    assert [p.NMFConfig.ring_radius for p in passes] == [17, 17, 17, 17]
-    assert [p.NMFConfig.background_downsampling_factor for p in passes] == [30, 30, 50, 50]
-    assert len(window.parameters.modified()) == 4
+    downsampling_before = [p.NMFConfig.background_downsampling_factor for p in passes]
+    window.parameters.set_meta_parameter(name="cell_radius", value=8)
+    assert {p.NMFConfig.ring_radius for p in passes} == {17}
+    assert {p.InitConfig.min_peak_distance for p in passes} == {4}
+    assert [p.NMFConfig.background_downsampling_factor for p in passes] == downsampling_before
+    assert window.values["motion_correct_filter_config"].reference_highpass_sigma == 8.0
+    assert window.values["spatial_highpass_config"].filter_sigma == 8.0
+    # the ring radius and min peak distance of every pass, and the two filter sigmas
+    assert len(window.parameters.modified()) == 2 * len(passes) + 2
     render_frames(window=window)
     assert "--config" in window.argv_run()
     window.parameters.reset_all()
