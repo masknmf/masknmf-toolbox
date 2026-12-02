@@ -64,7 +64,7 @@ class OnePhotonCalciumPipeline(BasePipeline):
         global-signal subtraction (rank 20) to make the filtered data, then two demixing passes on the filtered data
         and five on the unfiltered data. The unfiltered passes find signals at correlation thresholds 0.8, 0.6, 0.6,
         0.6, 0.6; the first starts from the filtered results, the later ones carry the background over. Every pass
-        uses a ring radius of 21 (2 * cell_radius + 1), min_brightness 0.5, merge_threshold 0.8 and
+        uses a ring radius of 21 (2 * cell_radius + 1), min_brightness 0.5, merge_threshold 0.6 and
         deletion_threshold -1 (no deletions by residual correlation). Demixing passes get the run's spline detrender,
         built from its frame rate. For cells of another size set pipeline.cell_radius.
         """
@@ -72,7 +72,6 @@ class OnePhotonCalciumPipeline(BasePipeline):
         cell_radius = 10
         ring_radius = 2 * cell_radius + 1
         min_brightness = 0.5
-        merge_threshold = 0.8
         min_peak_distance = max(cell_radius // 2, 3)
         deletion_threshold = -1  # correlations are >= -1, so no signal is deleted by the residual correlation test
         filter_sigma = float(cell_radius)
@@ -87,7 +86,6 @@ class OnePhotonCalciumPipeline(BasePipeline):
                                  ring_model_start_pt=None,
                                  ring_radius=ring_radius,
                                  min_brightness=min_brightness,
-                                 merge_threshold=merge_threshold,
                                  deletion_threshold=deletion_threshold,
                                  sign=default_sign)
             filtered_passes.append(SinglepassDemixingConfig(init_conf, nmf_conf))
@@ -108,7 +106,6 @@ class OnePhotonCalciumPipeline(BasePipeline):
                           ring_radius=ring_radius,
                           background_downsampling_factor=50,
                           min_brightness=min_brightness,
-                          merge_threshold=merge_threshold,
                           deletion_threshold=deletion_threshold,
                           sign=default_sign)
             )
