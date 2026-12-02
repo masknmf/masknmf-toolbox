@@ -147,10 +147,22 @@ class OnePhotonCalciumPipeline(BasePipeline):
 
     @property
     def cell_radius(self):
+        """
+        The soma radius in pixels that the ring radius of every demixing pass corresponds to (ring_radius // 2), or
+        each pass's in the order they run when they differ. It describes somatic data only.
+        """
         return super().cell_radius
 
     @cell_radius.setter
     def cell_radius(self, value: int):
+        """
+        Set the typical soma radius in pixels. This is for somatic data only; use 20 for dendritic data. Every
+        demixing pass gets a ring radius just over the cell diameter (2 * value + 1), and its
+        background_downsampling_factor is raised to the cell diameter (2 * value) when it is below that.
+        background_downsampling_factor is otherwise left as it is, so set it on the NMFConfig afterwards to tune it
+        on its own. Both values are read only by a pass that fits the ring background (ring_model_start_pt set and
+        below maxiter), so a pass with the background updates off runs the same.
+        """
         BasePipeline.cell_radius.fset(self, value)
         self.motion_correct_filter_config.reference_highpass_sigma = float(value)
         self.spatial_highpass_config.filter_sigma = float(value)
