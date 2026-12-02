@@ -709,8 +709,11 @@ class BasePipeline(ABC):
         self.mark_demixing_configs_given()
 
     def mark_demixing_configs_given(self):
-        """Add the demixing configs to configs_given; a resumed run replaces every config not in it with the earlier run's."""
+        """Add the demixing configs to configs_given; a resumed run replaces every config not in it with the earlier run's"""
         configs_changed = self.demixing_configs if isinstance(self.demixing_configs, list) else [self.demixing_configs]
+        ## Better to mark everything by default associated with demixing, if it exists
+        if hasattr(self, 'spatial_highpass_config'):
+            configs_changed.append(self.spatial_highpass_config)
         for name in self.default_configs():
             if any(getattr(self, name) is config for config in configs_changed if not isinstance(config, str)):
                 self.configs_given.add(name)
