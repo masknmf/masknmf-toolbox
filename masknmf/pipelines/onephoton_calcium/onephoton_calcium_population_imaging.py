@@ -76,6 +76,7 @@ class OnePhotonCalciumPipeline(BasePipeline):
         min_peak_distance = max(cell_radius // 2, 3)
         deletion_threshold = -1  # correlations are >= -1, so no signal is deleted by the residual correlation test
         filter_sigma = float(cell_radius)
+        reference_highpass_sigma = float(cell_radius)
 
         filtered_passes = []
         for i in range(2):
@@ -117,7 +118,7 @@ class OnePhotonCalciumPipeline(BasePipeline):
                                                                               overlaps=(30, 30),
                                                                               max_rigid_shifts=(30, 30),
                                                                               max_deviation_rigid=(3, 3)),
-                'motion_correct_filter_config': SpatialHighpassMotionCorrectionConfig(reference_highpass_sigma=5.0),
+                'motion_correct_filter_config': SpatialHighpassMotionCorrectionConfig(reference_highpass_sigma=reference_highpass_sigma),
                 'compress_config': CompressDenoiseConfig(block_sizes=(32, 32)),
                 'global_filter_config': GlobalSignalFilterConfig(rank=20),
                 'spatial_highpass_config': SpatialHighpassConfig(filter_sigma=filter_sigma),
