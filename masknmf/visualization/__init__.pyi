@@ -6,6 +6,7 @@ from . import (
     demixing_vis as demixing_vis,
     imgui as imgui,
     motion_vis as motion_vis,
+    multiresult_vis as multiresult_vis,
     multisession_vis as multisession_vis,
     pixel_mask as pixel_mask,
     plots as plots,
@@ -27,5 +28,6 @@ from .demixing_vis import (
     visualize_superpixels_peaks as visualize_superpixels_peaks,
 )
 from .multisession_vis import MultiSessionDemixingVis as MultiSessionDemixingVis
+from .multiresult_vis import MultiResultDemixingVis as MultiResultDemixingVis
 from .classification_vis import ClassificationVis as ClassificationVis
 from .compression_vis import CompressionVis as CompressionVis
