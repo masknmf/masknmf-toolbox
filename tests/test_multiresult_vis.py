@@ -65,7 +65,7 @@ def viewer(tmp_path):
     write_suite2p_plane(tmp_path / "b" / "plane0", [(10, 13), (4, 5), (12, 3)], seed=2)
     viewer = masknmf.MultiResultDemixingVis(
         [tmp_path / "a" / "plane0", tmp_path / "b" / "plane0"],
-        canvases=[RenderCanvas(size=(1200, 800), pixel_ratio=1) for _ in range(2)],
+        canvas=RenderCanvas(size=(1400, 900), pixel_ratio=1),
     )
     viewer.show()
     # NOTE: no close(): fastplotlib 0.7's Figure.close reads _recording, which only a recording sets
@@ -83,12 +83,12 @@ def test_a_selection_in_either_viewer_selects_and_plots_its_pair(viewer):
     a.group_clear()
     a._select_component(1)
     assert b._active_component == 0
-    pair = ["suite2p 1 signal 1", "suite2p 2 signal 0"]
+    pair = ["suite2p 1 signal 1 (z)", "suite2p 2 signal 0 (z)"]
     assert labels(a) == labels(b) == pair
     b.group_clear()
     b._select_component(2)
     assert a._active_component is None
-    assert labels(b) == ["suite2p 2 signal 2"]
+    assert labels(b) == ["suite2p 2 signal 2 (z)"]
     assert "no suite2p 1 match" in b._selection_status()
 
 
@@ -98,7 +98,7 @@ def test_a_group_plots_every_pair_first_pipeline_first(viewer):
     a._select_component(0)
     a.group_add(1)
     assert sorted(b._group) == [0, 1]
-    assert labels(a) == labels(b) == ["suite2p 1 signal 0", "suite2p 2 signal 1", "suite2p 1 signal 1", "suite2p 2 signal 0"]
+    assert labels(a) == labels(b) == ["suite2p 1 signal 0 (z)", "suite2p 2 signal 1 (z)", "suite2p 1 signal 1 (z)", "suite2p 2 signal 0 (z)"]
 
 
 def test_pairs_share_a_color_and_the_tables_get_sim_and_match(viewer):
@@ -109,12 +109,32 @@ def test_pairs_share_a_color_and_the_tables_get_sim_and_match(viewer):
     assert np.isnan(b._order.columns["match"][2]) and b._order.columns["match"][0] == 1
 
 
-def test_time_and_pan_follow_the_other_viewer(viewer):
+def test_one_figure_holds_a_panel_per_pipeline_and_one_trace_plot(viewer):
     a, b = viewer.viewers
-    a.reference_index.set({"time": 2.0})
-    assert b.reference_index["time"] == 2.0
-    camera_b = b.figure[next(iter(b._panels))].camera
-    assert camera_b in a.figure[next(iter(a._panels))].controller.cameras
-    for vis in viewer.viewers:
-        for _ in range(2):
-            vis.figure.canvas.draw()
+    assert a.figure is b.figure and a.traces is b.traces
+    assert list(a._panels) == ["1"] and list(b._panels) == ["2"]
+    assert a._panels["1"].current.startswith("suite2p 1 ") and b._panels["2"].current.startswith("suite2p 2 ")
+    assert a.figure["2"].camera in a.figure["1"].controller.cameras
+    a._set_source("2", "suite2p 2 signals")
+    assert b._panels["2"].current == "suite2p 2 signals"
+    for _ in range(2):
+        a.figure.canvas.draw()
+
+
+def test_the_overlay_settings_and_color_by_reach_the_second_panel(viewer):
+    a, b = viewer.viewers
+    a._show_contours, a._mask_opacity = True, 0.2
+    a._color_by = "sim"
+    a._share_overlay()
+    assert b._show_contours and b._mask_opacity == 0.2 and b._color_by == "sim"
+    a._color_by = "signal id"
+    a._share_overlay()
+    assert b._footprints.colors is b._pair_colors
+
+
+def test_the_signals_tab_steps_through_either_table(viewer):
+    a, b = viewer.viewers
+    a._table_partner = True
+    b._order.pos = 0
+    a._step(1)
+    assert b._active_component == b._order.current
