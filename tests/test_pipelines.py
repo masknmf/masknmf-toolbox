@@ -452,3 +452,16 @@ def test_an_init_argument_that_is_also_a_settable_property_gets_one_flag(capsys)
     with pytest.raises(SystemExit):
         parser.parse_args(["run", "--pipeline", "two-photon-calcium", "--help"])
     assert "A note on the memory" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("slug", SLUGS)
+def test_no_pipeline_defaults_to_the_denoiser_with_temporal_averaging(slug):
+    config = scraper.pipeline_registry()[slug].default_configs().get("compress_config")
+    if isinstance(config, masknmf.pipelines.configs.compression_configs.CompressDenoiseConfig):
+        assert config.temporal_avg_factor == 1
+
+
+def test_compress_strategy_refuses_the_denoiser_with_temporal_averaging(tmp_path):
+    config = masknmf.pipelines.configs.compression_configs.CompressDenoiseConfig(temporal_avg_factor=10)
+    with pytest.raises(ValueError, match="temporal_avg_factor 1"):
+        BrokenPipeline(output_folder=tmp_path).compress_strategy(config)

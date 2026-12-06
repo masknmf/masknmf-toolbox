@@ -524,6 +524,10 @@ class BasePipeline(ABC):
             return CompressStrategy(device=self.device, device_memory_gb=self.device_memory_gb,
                         host_memory_gb=self.host_memory_gb,**kwargs)
         if isinstance(config, CompressDenoiseConfig):
+            if config.temporal_avg_factor != 1:
+                # the blind-spot denoiser is trained on the compressed traces at the full frame rate
+                raise ValueError(f"CompressDenoiseConfig needs temporal_avg_factor 1, got {config.temporal_avg_factor}; "
+                                 f"use CompressConfig to average frames without the denoiser")
             return CompressDenoiseStrategy(device=self.device, device_memory_gb=self.device_memory_gb,
                         host_memory_gb=self.host_memory_gb, **kwargs)
         raise ValueError("Invalid compression config")
