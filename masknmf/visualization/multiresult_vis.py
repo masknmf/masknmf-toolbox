@@ -12,6 +12,7 @@ from imgui_bundle import imgui
 import masknmf
 from masknmf.utils import display
 from masknmf.demixing import CellStats
+from masknmf.demixing._adapters import Alignment, AlignedResults, estimate_alignment
 from masknmf.arrays import SwitchableArray
 from masknmf.visualization.demixing_vis import _DEFAULT_ORDER, SingleSessionDemixingVis
 from masknmf.visualization.imgui import GROUP_COLORS, SourceRightClickMenu, tooltip
@@ -23,6 +24,8 @@ _PIPELINE_COLORS = (GROUP_COLORS[0], GROUP_COLORS[3])
 _UNMATCHED_COLOR = (0.45, 0.45, 0.45)
 # a group's second-pipeline traces, darker than the first's in the same hue
 _SECOND_SHADE = 0.55
+# the movie kinds both panels can show, the first both pipelines have opening
+_COMPARE_ORDER = (*_DEFAULT_ORDER, "raw residual")
 
 
 def match_footprints(
@@ -174,14 +177,27 @@ class _PipelineVis(SingleSessionDemixingVis):
         finally:
             partner._mirroring = False
 
+    def _movies(self) -> OrderedDict:
+        """
+        The single viewer's movies plus each pipeline's residual against its registered movie, "raw residual": masknmf's
+        own residual is against its compressed movie, and another pipeline's is against the movie it demixed.
+        """
+        movies = super()._movies()
+        name_residual, name_raw = (self._panel_names.get(name, name) for name in ("residual", "raw residual"))
+        if self._is_masknmf_result:
+            if self.demixing_results.raw_residual_array is not None:
+                movies[name_raw] = self.demixing_results.raw_residual_array
+            return movies
+        return OrderedDict((name_raw if name == name_residual else name, movie) for name, movie in movies.items())
+
     def _signal_trace(self, k: int) -> np.ndarray:
         """
-        Signal ``k``'s demixed trace as a robust z-score: less its median, over 1.4826 times its median absolute
-        deviation. Pipelines put traces in their own units (suite2p F, masknmf movie units), so only this compares.
+        Signal ``k``'s demixed trace less its median, over its standard deviation. Pipelines put traces in their own
+        units (suite2p F, masknmf movie units), so only this compares. The standard deviation, as GIAnT's and caiman's
+        denoised traces are 0 at most frames, which makes their median absolute deviation 0.
         """
         trace = self.demixing_results.temporal_demixed[:, k].double().cpu().numpy()
-        centered = trace - np.median(trace)
-        return centered / max(1.4826 * float(np.median(np.abs(centered))), 1e-12)
+        return (trace - np.median(trace)) / max(float(trace.std()), 1e-12)
 
     def _update_traces(self):
         """
@@ -191,12 +207,14 @@ class _PipelineVis(SingleSessionDemixingVis):
         signals = [k for k in self._group if isinstance(k, int)]
         if not self._group and self._active_component is not None:
             signals = [self._active_component]
-        if self.match is None or not self._show_traces or not signals or len(signals) != max(len(self._group), 1):
+        if not self._show_traces or not signals or len(signals) != max(len(self._group), 1):
             super()._update_traces()
             return
         lines = []
         for i, k in enumerate(signals):
-            pair = [(self, k), (self.partner, int(self.match[k]))]
+            ## NOTE: before pairing (the first selection while loading) a signal plots alone; the single viewer's
+            ## lines would compute roi averages, a pass over the whole movie for another pipeline's results
+            pair = [(self, k), (self.partner, -1 if self.match is None else int(self.match[k]))]
             if not self._first:
                 pair.reverse()
             for side, (viewer, j) in enumerate(pair):
@@ -312,6 +330,59 @@ def pair_viewers(a: _PipelineVis, b: _PipelineVis):
     display(f"{int((a.match >= 0).sum())} pairs: {len(a.match)} {a.pipeline} and {len(b.match)} {b.pipeline} signals")
 
 
+def open_pair(
+    results_paths: Sequence[str | os.PathLike],
+    raws: Sequence,
+    alignment: Alignment | None = None,
+    device: str = "cpu",
+) -> list[masknmf.io.OpenedResults]:
+    """
+    Open two pipelines' results of one recording on the first's frames and pixels.
+
+    The second gets the first's registered movie when it demixes the movie it is given (``fits_raw``), has none of
+    its own and matches the first's shape. Results of another shape are placed on the first's frames and pixels by
+    ``alignment``, estimated from the two registered movies when ``None``.
+
+    Raises
+    ------
+    ValueError
+        If either holds no demixed signals, or the shapes differ and either has no registered movie to align by.
+    """
+    from masknmf.demixing._adapters import adapter_for
+
+    first = masknmf.io.OpenedResults.open(results_paths[0], raw=raws[0], device=device)
+    # masknmf's residual against its registered movie needs the movie on the results
+    if isinstance(first.results, masknmf.DemixingResults) and first.results.motion_corrected_array is None and first.registered is not None:
+        first.results.motion_corrected_array = first.registered
+    adapter = adapter_for(results_paths[1])
+    second = None
+    if raws[1] is None and adapter is not None and adapter.fits_raw and first.registered is not None:
+        results, movie, skipped = adapter.from_path(results_paths[1], raw=first.registered, device=device)
+        if movie is not None and not skipped:
+            display(f"{adapter.pipeline}: the movie it demixed is {getattr(first.results, 'pipeline', 'masknmf')}'s registered movie")
+            second = masknmf.io.OpenedResults.resolve(results, registered=first.registered, device=device)
+    if second is None:
+        second = masknmf.io.OpenedResults.open(results_paths[1], raw=raws[1], device=device)
+    for path, opened in zip(results_paths, (first, second)):
+        if not hasattr(opened.results, "signals_array"):
+            raise ValueError(f"{path} holds no demixed signals")
+
+    shape = tuple(int(n) for n in first.results.shape)
+    if tuple(int(n) for n in second.results.shape) != shape:
+        if alignment is None:
+            movies = [opened.registered if opened.registered is not None else opened.raw for opened in (first, second)]
+            if any(movie is None for movie in movies):
+                raise ValueError(f"the results cover movies of shape {shape} and {tuple(second.results.shape)}, and "
+                                 "aligning them needs both registered movies; pass the raw movies, or the alignment")
+            alignment = estimate_alignment(movies[0], movies[1])
+        display(f"{getattr(second.results, 'pipeline', 'masknmf')} placed on {getattr(first.results, 'pipeline', 'masknmf')}'s frames and pixels: "
+                f"frame offset {alignment.frame_offset} (brightness correlation {alignment.frame_correlation:.3f}), "
+                f"pixel offset ({alignment.row_offset}, {alignment.col_offset}) (mean image correlation {alignment.image_correlation:.3f})")
+        aligned = AlignedResults(second.results, shape, alignment, registered=second.registered, shifts=second.shifts)
+        second = masknmf.io.OpenedResults.resolve(aligned, device=device)
+    return [first, second]
+
+
 class MultiResultDemixingVis:
     """
     Two pipelines' results on one movie (masknmf and caiman, GIAnT, suite2p, miniALI or ALI, or two masknmf runs) in
@@ -330,11 +401,17 @@ class MultiResultDemixingVis:
     Parameters
     ----------
     results_paths : Sequence[str | os.PathLike]
-        Two results files, or paths an adapter reads. The results must share frame count and field of view.
+        Two results files, or paths an adapter reads, of one recording.
     names : Sequence[str], optional
         A name per pipeline for titles and trace labels. ``None`` takes the pipelines' own, numbered when they repeat.
-    raw : masknmf.ArrayLike | np.ndarray | str | os.PathLike, optional
-        The raw movie for both pipelines. ``None`` lets each find its own, as the single viewer does.
+    raws : Sequence, optional
+        The raw movie of each, an array or a path; ``None`` for one lets it find its own, as the single viewer does.
+        When the second is another pipeline that demixes the movie it is given (caiman, minian) and has none, it gets
+        the first's registered movie: such pipelines are run on masknmf's registration, and their background and
+        residual are computed from it.
+    alignment : Alignment, optional
+        Where the second results sit on the first's frames and pixels, when their movies differ in shape (GIAnT pads
+        its canvas and starts after masknmf's bad frames). ``None`` estimates it from the two registered movies.
     min_similarity : float
         Footprints less similar than this are not paired.
     frame_rate : float, optional
@@ -349,7 +426,8 @@ class MultiResultDemixingVis:
         self,
         results_paths: Sequence[str | os.PathLike],
         names: Sequence[str] | None = None,
-        raw: masknmf.ArrayLike | np.ndarray | str | os.PathLike | None = None,
+        raws: Sequence[masknmf.ArrayLike | np.ndarray | str | os.PathLike | None] | None = None,
+        alignment: Alignment | None = None,
         min_similarity: float = 0.5,
         frame_rate: float | None = None,
         device: str = "cpu",
@@ -357,19 +435,15 @@ class MultiResultDemixingVis:
     ):
         if len(results_paths) != 2:
             raise ValueError(f"two results to compare, got {len(results_paths)}")
-        openeds = [masknmf.io.OpenedResults.open(path, raw=raw, device=device) for path in results_paths]
-        for path, opened in zip(results_paths, openeds):
-            if not hasattr(opened.results, "signals_array"):
-                raise ValueError(f"{path} holds no demixed signals")
-        shapes = [tuple(opened.results.shape) for opened in openeds]
-        if shapes[0] != shapes[1]:
-            raise ValueError(f"the results cover movies of shape {shapes[0]} and {shapes[1]}; they must be the same movie")
+        raws = [None, None] if raws is None else list(raws)
+        openeds = open_pair(results_paths=results_paths, raws=raws, alignment=alignment, device=device)
+        shapes = [tuple(int(n) for n in opened.results.shape) for opened in openeds]
         if names is None:
             names = [getattr(opened.results, "pipeline", "masknmf") for opened in openeds]
             if names[0] == names[1]:
                 names = [f"{name} {i + 1}" for i, name in enumerate(names)]
         if frame_rate is None:
-            frame_rate = getattr(openeds[0].results, "frame_rate", None)
+            frame_rate = next((rate for opened in openeds if (rate := getattr(opened.results, "frame_rate", None)) is not None), None)
         frame_timings = None if frame_rate is None else np.arange(shapes[0][0]) / frame_rate
 
         self._viewers = []
@@ -384,7 +458,7 @@ class MultiResultDemixingVis:
                     time_unit=None if frame_rate is None else "s",
                     device=device,
                     canvas=canvas,
-                    panel_names={movie: f"{name} {movie}" for movie in _DEFAULT_ORDER},
+                    panel_names={movie: f"{name} {movie}" for movie in _COMPARE_ORDER},
                     pipeline=name,
                     min_similarity=min_similarity,
                     host=self._viewers[0] if self._viewers else None,
@@ -395,7 +469,7 @@ class MultiResultDemixingVis:
         a.partner = b
         # both panels open on the first movie kind both pipelines have
         kinds = [{name.removeprefix(f"{vis.pipeline} ") for name in vis._movies()} for vis in (a, b)]
-        common = next((kind for kind in _DEFAULT_ORDER if kind in kinds[0] & kinds[1]), None)
+        common = next((kind for kind in _COMPARE_ORDER if kind in kinds[0] & kinds[1]), None)
         if common is not None:
             for vis in (a, b):
                 vis._set_source(next(iter(vis._panels)), f"{vis.pipeline} {common}")

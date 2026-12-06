@@ -138,3 +138,32 @@ def test_the_signals_tab_steps_through_either_table(viewer):
     b._order.pos = 0
     a._step(1)
     assert b._active_component == b._order.current
+
+
+def test_a_caiman_result_without_a_movie_gets_the_first_results_registered_movie(tmp_path):
+    from masknmf.visualization.multiresult_vis import open_pair
+    from test_adapter_sources import write_caiman_file, write_giant_matlab_run
+
+    write_giant_matlab_run(tmp_path / "giant")
+    write_caiman_file(tmp_path / "caiman.hdf5", with_ring_model=True)
+    first, second = open_pair([tmp_path / "giant", tmp_path / "caiman.hdf5"], raws=[None, None])
+    assert second.registered is first.registered and second.results.raw_residual_array is not None
+
+
+def test_results_of_another_shape_are_placed_on_the_first_by_the_alignment(tmp_path):
+    from masknmf.demixing._adapters import Alignment, AlignedResults
+    from masknmf.visualization.multiresult_vis import open_pair
+
+    write_suite2p_plane(tmp_path / "a" / "plane0", [(4, 5), (10, 13)], seed=1)
+    second = tmp_path / "b" / "plane0"
+    write_suite2p_plane(second, [(6, 8), (12, 16)], seed=2)
+    for name in ("F.npy", "Fneu.npy"):
+        np.save(second / name, np.load(second / name)[:, 3:])  ## 3 frames short
+    ops = np.load(second / "ops.npy", allow_pickle=True).item()
+    np.save(second / "ops.npy", {**ops, "nframes": FRAMES - 3, "yoff": ops["yoff"][3:], "xoff": ops["xoff"][3:]}, allow_pickle=True)
+    (second / "data.bin").unlink()
+    first, placed = open_pair([tmp_path / "a" / "plane0", second], raws=[None, None], alignment=Alignment(3, 2, 3))
+    assert isinstance(placed.results, AlignedResults) and placed.results.shape == first.results.shape
+    footprints = placed.results.spatial_demixed.to_dense().numpy().T.reshape(-1, HEIGHT, WIDTH)
+    assert [tuple(np.argwhere(f > 0).mean(0)) for f in footprints] == [(4.0, 5.0), (10.0, 13.0)]
+    assert not placed.results.temporal_demixed[:3].any()
