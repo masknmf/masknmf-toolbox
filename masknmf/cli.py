@@ -887,6 +887,41 @@ def command_view(args: argparse.Namespace) -> None:
     fpl.loop.run()
 
 
+def load_channel(path: str, channel: int | None):
+    """The movie at path; with channel, that channel of a (channels, frames, height, width) tiff, as Femtonics writes."""
+    if channel is None:
+        return path
+    import tifffile
+
+    try:
+        movie = tifffile.memmap(path)
+    except ValueError:
+        movie = tifffile.imread(path)
+    if movie.ndim != 4:
+        fail(f"--channel needs a (channels, frames, height, width) tiff; {path} is {movie.shape}")
+    return movie[channel]
+
+
+def command_compare(args: argparse.Namespace) -> None:
+    """Open two pipelines' results of one recording side by side in one window, signals paired by footprint."""
+    import fastplotlib as fpl
+    from masknmf.utils.display import handler as handler_console
+
+    handler_console.setFormatter(logging.Formatter("%(message)s"))
+    device = str(masknmf.utils.torch_select_device()) if args.device == "auto" else args.device
+    raws = [load_channel(args.raw, args.channel), load_channel(args.raw_b, args.channel_b)]
+    viewer = masknmf.MultiResultDemixingVis(
+        [str(Path(path).expanduser()) for path in args.results],
+        names=args.names,
+        raws=raws,
+        min_similarity=args.min_similarity,
+        frame_rate=args.fs,
+        device=device,
+    )
+    viewer.show()
+    fpl.loop.run()
+
+
 def open_demixing_viewer(
     args: argparse.Namespace, filepath_results: str, names_present: list[str], canvas=None
 ) -> "masknmf.SingleSessionDemixingVis":
@@ -1164,7 +1199,7 @@ def build_parser(spec: Optional[scraper.PipelineSpec], command: Optional[str] = 
         argparse.ArgumentParser: The parser
     """
     # NOTE: listing the adapters imports them and torch, so only view and serve, whose help shows the list, pay for it
-    if command in ("view", "serve"):
+    if command in ("view", "serve", "compare"):
         from masknmf.demixing._adapters import adapter_raw_sources, adapter_sources
 
         help_adapters = f"Other pipelines' results open through their adapters: {adapter_sources()}"
@@ -1249,6 +1284,25 @@ def build_parser(spec: Optional[scraper.PipelineSpec], command: Optional[str] = 
         help="multisession viewer: the grid of session panels; default one row of up to three",
     )
     parser_view.set_defaults(handler=command_view)
+
+    parser_compare = subparsers.add_parser(
+        "compare", help="open two pipelines' results of one recording side by side, signals paired by footprint"
+    )
+    parser_compare.add_argument(
+        "results", nargs=2, help="two results: masknmf .hdf5 files or another pipeline's results. " + help_adapters
+    )
+    parser_compare.add_argument("--raw", default=None, help="the first results' raw movie, when it is not found beside them")
+    parser_compare.add_argument("--channel", default=None, type=int, help="the channel of --raw, a (channels, frames, height, width) tiff")
+    parser_compare.add_argument(
+        "--raw-b", default=None,
+        help="the second results' raw movie; caiman and minian results without one get the first's registered movie, the movie they are run on",
+    )
+    parser_compare.add_argument("--channel-b", default=None, type=int, help="the channel of --raw-b")
+    parser_compare.add_argument("--names", default=None, nargs=2, help="a name per pipeline for titles and trace labels")
+    parser_compare.add_argument("--min-similarity", default=0.5, type=float, help="footprints less similar than this stay unpaired")
+    parser_compare.add_argument("--fs", default=None, type=float, help="acquisition rate in Hz")
+    parser_compare.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    parser_compare.set_defaults(handler=command_compare)
 
     parser_serve = subparsers.add_parser("serve", help="serve the demixing viewer to a browser")
     parser_serve.add_argument("results", nargs="?", default=None, help="a results .hdf5 file, or a folder: its results files are listed in the browser to pick from; none serves the launcher")
