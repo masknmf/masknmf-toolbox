@@ -7,7 +7,7 @@ import scipy.sparse as sp
 import torch
 
 from masknmf.arrays.array_interfaces import ArrayLike, LazyFrameLoader
-from masknmf.demixing._base_results import BaseResults
+from masknmf.demixing._base_results import BaseResults, frames_as_numpy
 from masknmf.demixing.demixing_arrays import SignalsArray
 from masknmf.demixing.demixing_utils import scipy_sparse_to_torch
 from masknmf.utils import SparseCOOTensor
@@ -142,7 +142,7 @@ class _CaimanRingModel:
         return np.ascontiguousarray(pixels.reshape(width, height, -1).transpose(2, 1, 0))
 
     def movie_pixels(self, frame_ids: np.ndarray) -> np.ndarray:
-        frames = np.asarray(self._movie[np.asarray(frame_ids)], dtype=np.float32)
+        frames = frames_as_numpy(self._movie, frame_ids).astype(np.float32)
         return self._to_pixels(frames.reshape((-1,) + self._fov_shape))
 
     def background_pixels(self, Y: np.ndarray, frame_ids: np.ndarray) -> np.ndarray:
@@ -253,6 +253,7 @@ class CaimanResults(BaseResults):
 
     pipeline = "caiman"
     source = "caiman CNMF.save output"
+    fits_raw = True
 
     @classmethod
     def matches(cls, path: Path) -> bool:
