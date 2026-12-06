@@ -4,8 +4,9 @@ from masknmf.demixing._adapters._miniali_adapter import MiniALIResults
 from masknmf.demixing._adapters._caiman_adapter import CaimanResults, load_caiman_memmap 
 from masknmf.demixing._adapters._giant_adapter import GiantResults
 from masknmf.demixing._adapters._ali_adapter import ALIResults
+from masknmf.demixing._adapters._minian_adapter import MinianResults
 
-ADAPTERS = (Suite2pResults, CaimanResults, MiniALIResults, GiantResults, ALIResults)
+ADAPTERS = (Suite2pResults, CaimanResults, MiniALIResults, GiantResults, ALIResults, MinianResults)
 
 
 def adapter_for(path) -> type[BaseResults] | None:
