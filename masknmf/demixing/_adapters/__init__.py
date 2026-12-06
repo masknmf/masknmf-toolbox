@@ -5,6 +5,7 @@ from masknmf.demixing._adapters._caiman_adapter import CaimanResults, load_caima
 from masknmf.demixing._adapters._giant_adapter import GiantResults
 from masknmf.demixing._adapters._ali_adapter import ALIResults
 from masknmf.demixing._adapters._minian_adapter import MinianResults
+from masknmf.demixing._adapters._aligned import Alignment, AlignedResults, estimate_alignment
 
 ADAPTERS = (Suite2pResults, CaimanResults, MiniALIResults, GiantResults, ALIResults, MinianResults)
 
