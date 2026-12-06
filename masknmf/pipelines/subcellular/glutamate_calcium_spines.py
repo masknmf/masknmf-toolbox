@@ -88,7 +88,7 @@ class GlutamateCalciumSpinePipeline(BasePipeline):
                                    reassign_background=False)
             passes.append(SinglepassDemixingConfig(init_config, nmf_config))
         return {'motion_correct_config': RigidMotionCorrectionConfig(max_shifts=(40, 40)),
-                'compress_config': CompressDenoiseConfig(block_sizes=(10, 10), temporal_avg_factor=10),
+                'compress_config': CompressDenoiseConfig(block_sizes=(10, 10), temporal_avg_factor=1),
                 'demixing_config': MultipassDemixingConfig(passes)}
 
     @property
