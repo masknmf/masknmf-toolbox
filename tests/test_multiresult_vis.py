@@ -37,22 +37,22 @@ def write_suite2p_plane(folder, centers, seed: int) -> None:
 
 
 def test_footprints_pair_one_to_one_whatever_their_order_scale_or_sign():
-    from masknmf.visualization.multiresult_vis import match_footprints
+    from masknmf.visualization.multiresult_vis import footprint_cosine, match_footprints
 
     a = sparse_footprints([(4, 5), (10, 13), (8, 9)])
     b = sparse_footprints([(10, 13), (4, 6), (12, 3)], weight=-3.0)
-    match_a, match_b, similarity_a, similarity_b = match_footprints(a, b, min_similarity=0.5)
-    assert match_a.tolist() == [1, 0, -1]
-    assert match_b.tolist() == [1, 0, -1]
-    assert similarity_a[1] == pytest.approx(1.0) and similarity_a[0] == pytest.approx(0.8)
-    assert 0 < similarity_a[2] < 0.5 and similarity_b[2] == 0.0
+    cosine = footprint_cosine(a, b)
+    rows, cols = match_footprints(cosine, min_cosine=0.5)
+    assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 1), (1, 0)]
+    assert cosine[1, 0] == pytest.approx(1.0) and cosine[0, 1] == pytest.approx(0.8)
+    assert 0 < cosine[2].max() < 0.5 and cosine[:, 2].max() == 0.0
 
 
 def test_footprints_over_other_fields_of_view_do_not_pair():
-    from masknmf.visualization.multiresult_vis import match_footprints
+    from masknmf.visualization.multiresult_vis import footprint_cosine
 
     with pytest.raises(ValueError, match="fields of view differ"):
-        match_footprints(sparse_footprints([(4, 5)]), torch.sparse_coo_tensor(size=(10, 1)))
+        footprint_cosine(sparse_footprints([(4, 5)]), torch.sparse_coo_tensor(size=(10, 1)))
 
 
 @pytest.fixture
