@@ -9,9 +9,12 @@ minian fits the movie after its own preprocessing (notebooks/pipeline/pipeline.i
 with a median filter of ``ksize`` pixels and a morphological tophat with a disk of radius ``wnd``. Its model is
     y = A (C + b0 + c0) + b f + residual
 where b0 is each unit's baseline and c0 its initial decay. Given the movie minian read, both are recomputed here frame
-by frame, so the movie splits exactly as
-    movie = A C + background + residual,    background = movie - y + b f + A (b0 + c0)
-the background holding everything the preprocessing removed. The folder holds no frame rate.
+by frame. With M = median(q - min_t q), so that y = M - opening(M), the residual with respect to the movie counts what
+the minimum and the tophat's opening removed as background and leaves what the median filter removed in the residual
+(the paper's ``minian_results.py``):
+    residual   = y - A (C + b0 + c0) - b f + (movie - min_t q - M)
+    background = min_t q + opening(M) + b f + A (b0 + c0) - its per-pixel mean
+so movie = A C + background + residual + that mean. The folder holds no frame rate.
 """
 import os
 from pathlib import Path
@@ -22,7 +25,7 @@ import torch
 
 from masknmf.arrays.array_interfaces import ArrayLike
 from masknmf.demixing._base_results import BaseResults, frames_as_numpy
-from masknmf.demixing._adapters._caiman_adapter import _ChunkedFrames
+from masknmf.demixing._adapters._caiman_adapter import _ChunkedFrames, sample_mean_frame
 from masknmf.demixing.demixing_arrays import SignalsArray
 from masknmf.demixing.demixing_utils import scipy_sparse_to_torch
 from masknmf.utils import SparseCOOTensor
@@ -128,6 +131,7 @@ class _MinianModel:
         self._ksize_median = int(ksize_median)
         self._disk = skimage.morphology.disk(int(wnd_tophat)).astype(np.uint8)
         self._glow = None
+        self._background_mean = None
 
     @property
     def num_frames(self) -> int:
@@ -151,34 +155,51 @@ class _MinianModel:
     def _filter(self, frame: np.ndarray) -> np.ndarray:
         import cv2
 
-        return cv2.morphologyEx(cv2.medianBlur(frame, self._ksize_median), cv2.MORPH_TOPHAT, self._disk)
+        filtered = cv2.medianBlur(frame, self._ksize_median)
+        return filtered, cv2.morphologyEx(filtered, cv2.MORPH_TOPHAT, self._disk)
 
-    def preprocessed(self, frames_8bit: np.ndarray) -> np.ndarray:
-        """minian's ``denoise`` (median) then ``remove_background`` (tophat) of 8-bit frames, as float32."""
+    def preprocessed(self, frames_8bit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """minian's ``denoise`` (median, M) then ``remove_background`` (tophat, y) of 8-bit frames, each float32."""
         from concurrent.futures import ThreadPoolExecutor
 
         ## NOTE: minian keeps uint8 through both filters; q - glow cannot wrap since glow is the minimum
         glowless = frames_8bit - self.glow[None]
         # cv2 releases the GIL: threads over frames run 7x faster than one at a time (600 x 600, 11 ms a frame alone)
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
-            return np.stack(list(pool.map(self._filter, glowless))).astype(np.float32)
+            filtered = list(pool.map(self._filter, glowless))
+        return np.stack([m for m, _ in filtered]).astype(np.float32), np.stack([y for _, y in filtered]).astype(np.float32)
+
+    def _background_full(self, frame_ids: np.ndarray) -> np.ndarray:
+        return self._split_full(frame_ids)["background"]
+
+    @property
+    def background_mean(self) -> np.ndarray:
+        """The background before its mean is removed, averaged over evenly spaced frames, (height, width); kept."""
+        if self._background_mean is None:
+            self._background_mean = sample_mean_frame(self._background_full, self.num_frames)
+        return self._background_mean
 
     def split(self, frame_ids: np.ndarray) -> dict[str, np.ndarray]:
-        """The movie, its background and residual at frame_ids, each (k, height, width)."""
+        """The movie, its mean-zero background and residual at frame_ids, each (k, height, width)."""
+        parts = self._split_full(frame_ids)
+        return {"movie": parts["movie"], "background": parts["background"] - self.background_mean, "residual": parts["residual"]}
+
+    def _split_full(self, frame_ids: np.ndarray) -> dict[str, np.ndarray]:
         movie = frames_as_numpy(self._movie, frame_ids).astype(np.float32)
         frames_8bit = np.clip(np.rint(movie), 0, 255).astype(np.uint8)
-        y = self.preprocessed(frames_8bit)
+        filtered, y = self.preprocessed(frames_8bit)
         k = len(frame_ids)
         shape = (k, *self._fov_shape)
         background_model = (self._f[frame_ids, None] * self._b[None]).reshape(shape)
         units = ((self._C[frame_ids] + self._baseline[frame_ids]) @ self._A_T).reshape(shape)
         baseline_units = (self._baseline[frame_ids] @ self._A_T).reshape(shape)
-        residual = y - units - background_model
-        return {"movie": movie, "background": movie - y + background_model + baseline_units, "residual": residual}
+        removed = self.glow[None].astype(np.float32) + filtered - y  ## min_t q + opening(M)
+        residual = y - units - background_model + (movie - self.glow[None] - filtered)
+        return {"movie": movie, "background": removed + background_model + baseline_units, "residual": residual}
 
 
 class MinianBackgroundArray(_ChunkedFrames):
-    """Everything in the movie besides A C and the residual: what minian's preprocessing removed, b f, and A (b0 + c0)."""
+    """min_t q + opening(M) + b f + A (b0 + c0), less its per-pixel mean (see the module docstring)."""
 
     def __init__(self, model: _MinianModel):
         self._model = model
@@ -192,7 +213,7 @@ class MinianBackgroundArray(_ChunkedFrames):
 
 
 class MinianResidualArray(_ChunkedFrames):
-    """minian's own residual, y - A (C + b0 + c0) - b f, on its preprocessed movie y."""
+    """minian's residual with respect to the movie: y - A (C + b0 + c0) - b f plus what the median filter removed."""
 
     def __init__(self, model: _MinianModel):
         self._model = model

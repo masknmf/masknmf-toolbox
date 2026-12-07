@@ -59,7 +59,7 @@ def test_a_minian_folder_opens_with_its_units_matched_by_id(minian_folder):
     assert results.raw_residual_array is None and results.fluctuating_background_array is None
 
 
-def test_minians_residual_is_its_preprocessed_movie_less_its_model_and_splits_the_movie_exactly(minian_folder):
+def test_minians_residual_is_its_preprocessed_movie_less_its_model_plus_what_the_median_filter_removed(minian_folder):
     import cv2
     import skimage.morphology
     import zarr
@@ -69,15 +69,19 @@ def test_minians_residual_is_its_preprocessed_movie_less_its_model_and_splits_th
     assert raw is movie and skipped == []
     read = {name: np.asarray(zarr.open_group(str(folder / f"{name}.zarr"))[name][:]) for name in ("C", "b0", "c0", "b", "f")}
     frames_8bit = np.clip(np.rint(movie), 0, 255).astype(np.uint8)
-    glowless = frames_8bit - frames_8bit.min(axis=0)
-    preprocessed = np.stack([cv2.morphologyEx(cv2.medianBlur(frame, 7), cv2.MORPH_TOPHAT, skimage.morphology.disk(15)) for frame in glowless]).astype(np.float32)
+    glow = frames_8bit.min(axis=0)
+    filtered = np.stack([cv2.medianBlur(frame, 7) for frame in frames_8bit - glow])
+    preprocessed = np.stack([cv2.morphologyEx(frame, cv2.MORPH_TOPHAT, skimage.morphology.disk(15)) for frame in filtered]).astype(np.float32)
     units = np.einsum("uf,uhw->fhw", read["C"] + read["b0"] + read["c0"], minian_footprints())
-    expected = preprocessed - units - read["f"][:, None, None] * read["b"][None]
+    ## the paper's minian_results.compute_residual(is_raw=True)
+    expected = preprocessed - units - read["f"][:, None, None] * read["b"][None] + (movie - glow - filtered.astype(np.float32))
     residual = results.raw_residual_array[:]
+    background = results.fluctuating_background_array[:]
     assert np.allclose(residual, expected, atol=1e-4)
+    assert np.allclose(background.mean(axis=0), 0, atol=1e-3)
     signals = results.signals_array[:]
     signals = signals.numpy() if isinstance(signals, torch.Tensor) else signals
-    assert np.allclose(signals + results.fluctuating_background_array[:] + residual, movie, atol=1e-3)
+    assert np.allclose(signals + background + results._model.background_mean + residual, movie, atol=1e-3)
     averages = results.residual_roi_averages.numpy()
     weights = minian_footprints().reshape(3, -1)
     assert np.allclose(averages, (weights / weights.sum(1, keepdims=True)) @ residual.reshape(FRAMES, -1).T, atol=1e-4)
@@ -92,7 +96,7 @@ def add_giant_baseline(folder, f0: np.ndarray, baseline_window: float) -> None:
         f["params/baselineWindow_samps"] = np.full((1, 1), baseline_window)
 
 
-def test_a_giant_matlab_runs_background_reproduces_its_f0_and_splits_the_registered_movie(tmp_path):
+def test_a_giant_matlab_runs_background_and_its_mean_reproduce_its_f0_and_its_residual_uses_the_least_squares_traces(tmp_path):
     folder = tmp_path / "giant_matlab"
     write_giant_matlab_run(folder)
     rng = np.random.default_rng(8)
@@ -100,12 +104,13 @@ def test_a_giant_matlab_runs_background_reproduces_its_f0_and_splits_the_registe
     add_giant_baseline(folder, f0, baseline_window=20.0)
     results = GiantResults(folder)
     background = results.fluctuating_background_array[:]
+    assert np.allclose(background.mean(axis=0), 0, atol=1e-3)
     footprints = results.spatial_demixed.to_dense().numpy()
-    projected = background.reshape(FRAMES, -1) @ footprints / (footprints ** 2).sum(axis=0)
+    projected = (background + results.baseline.mean_frame).reshape(FRAMES, -1) @ footprints / (footprints ** 2).sum(axis=0)
     assert np.allclose(projected, f0, rtol=1e-4)  ## the background is float32 at ~400 here
-    signals = results.signals_array[:]
-    signals = signals.numpy() if isinstance(signals, torch.Tensor) else signals
-    assert np.allclose(signals + background + results.raw_residual_array[:], results.registered_array[:], atol=1e-3)
+    signals_raw = results.temporal_demixed_raw.numpy() @ footprints.T  ## (frames, pixels)
+    expected = results.registered_array[:] - signals_raw.reshape(results.shape) - background - results.baseline.mean_frame
+    assert np.allclose(results.raw_residual_array[:], expected, atol=1e-3, equal_nan=True)
 
 
 def test_a_giant_run_without_f0_in_movie_units_has_no_residual(tmp_path):
@@ -167,3 +172,40 @@ def test_aligned_results_carry_footprints_traces_and_movies_onto_the_target(two_
     registered = aligned.registered_array[:]
     assert np.allclose(registered[:44, :, 1:], target[:44, :, 1:])
     assert np.isnan(registered[44:]).all() and np.isnan(registered[:, :, 0]).all()
+
+
+def test_caimans_background_is_mean_zero_and_its_residual_is_the_movie_less_every_component_and_the_ring_model(tmp_path):
+    from masknmf.demixing._adapters import CaimanResults
+    from masknmf.demixing._adapters._caiman_adapter import caiman_f_to_c_pixel_order
+
+    from test_adapter_sources import write_caiman_file
+
+    path = tmp_path / "cnmfe.hdf5"
+    write_caiman_file(path, with_ring_model=True)
+    rng = np.random.default_rng(10)
+    pixels = HEIGHT * WIDTH
+    W = sp.random(pixels, pixels, density=0.02, random_state=11, dtype=np.float32, format="csc")
+    b0 = (50 + 10 * rng.random(pixels)).astype(np.float32)
+    with h5py.File(path, "a") as f:
+        del f["estimates/W"], f["estimates/b0"]
+        group = f["estimates"].create_group("W")
+        group["data"], group["indices"], group["indptr"], group["shape"] = W.data, W.indices, W.indptr, np.array(W.shape)
+        f["estimates/b0"] = b0
+        A_f = sp.csc_matrix((f["estimates/A/data"][:], f["estimates/A/indices"][:], f["estimates/A/indptr"][:]), tuple(f["estimates/A/shape"][:]))
+        C = f["estimates/C"][:]
+    movie = (40 + 150 * rng.random((FRAMES, HEIGHT, WIDTH))).astype(np.float32)
+    results, _, skipped = CaimanResults.from_path(path, raw=movie)
+    assert skipped == []
+    Y = movie.transpose(2, 1, 0).reshape(pixels, FRAMES)  ## caiman's Fortran pixel order
+    B = b0[:, None] + W @ (Y - A_f @ C - b0[:, None])
+    B = B.reshape(WIDTH, HEIGHT, FRAMES).transpose(2, 1, 0)
+    background, residual = results.fluctuating_background_array[:], results.raw_residual_array[:]
+    assert np.allclose(background, B - B.mean(axis=0), atol=1e-3)
+    rejected = (caiman_f_to_c_pixel_order(A_f[:, [1]], (HEIGHT, WIDTH)) @ C[[1]]).T.reshape(FRAMES, HEIGHT, WIDTH)
+    signals = results.signals_array[:]
+    signals = signals.numpy() if isinstance(signals, torch.Tensor) else signals
+    assert np.allclose(residual, movie - signals - rejected - B, atol=1e-3)
+    weights = results.spatial_demixed.to_dense().numpy().T
+    weights = weights / weights.sum(axis=1, keepdims=True)
+    assert np.allclose(results.fluctuating_background_roi_averages.numpy(), weights @ background.reshape(FRAMES, -1).T, atol=1e-3)
+    assert np.allclose(results.residual_roi_averages.numpy(), weights @ residual.reshape(FRAMES, -1).T, atol=1e-3)

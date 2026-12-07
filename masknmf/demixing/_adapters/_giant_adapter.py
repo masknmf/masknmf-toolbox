@@ -24,7 +24,9 @@ For GIAnT-MATLAB, whose F0 is in the units of the movie, the background here is 
        penalty (fitB in extractTrial.m), fit to registered - footprints @ denoised over the frames GIAnT kept;
     2. the least-norm correction within the footprints' span that makes H' B / sum(H^2) equal the saved F0 at every
        frame. GIAnT's fast surround predictors live in this correction where they touch a source.
-So the residual, registered - footprints @ denoised - B, projects onto each footprint exactly as GIAnT's own does.
+The background shown is B less its mean over frames. The residual is taken with the least-squares traces, as masknmf's
+raw residual is with its raw traces and as the paper's raw-residual movies are (``movie_giant_raw_residual.py``):
+    residual = registered - footprints @ dF_ls - B
 """
 import os
 from dataclasses import dataclass
@@ -294,6 +296,15 @@ class GiantBaseline:
         self._correction = gap @ np.linalg.pinv((self._footprints.T @ self._footprints).toarray()).T
         self.agreement = float(np.corrcoef(smooth_on_footprints[np.isfinite(self._f0)], target[np.isfinite(self._f0)])[0, 1])
 
+    @property
+    def mean_frame(self) -> np.ndarray:
+        """B averaged over every frame, (height, width)."""
+        if self._coefficients is None:
+            self._fit()
+        _, height, width = self._registered.shape
+        mean = self._basis.mean(axis=0) @ self._coefficients.T + self._footprints @ self._correction.mean(axis=0)
+        return mean.reshape(height, width).astype(np.float32)
+
     def frames(self, frame_ids: np.ndarray) -> np.ndarray:
         """B at frame_ids, (k, height, width)."""
         if self._coefficients is None:
@@ -304,7 +315,7 @@ class GiantBaseline:
 
 
 class GiantBackgroundArray(LazyFrameLoader):
-    """GIAnT's baseline B, rebuilt by GiantBaseline, (frames, height, width)."""
+    """GIAnT's baseline B less its mean over frames, rebuilt by GiantBaseline, (frames, height, width)."""
 
     def __init__(self, baseline: GiantBaseline, shape: tuple[int, int, int]):
         self._baseline = baseline
@@ -323,11 +334,11 @@ class GiantBackgroundArray(LazyFrameLoader):
         return 3
 
     def _compute_at_indices(self, indices) -> np.ndarray:
-        return self._baseline.frames(np.atleast_1d(np.arange(self._shape[0])[indices]))
+        return self._baseline.frames(np.atleast_1d(np.arange(self._shape[0])[indices])) - self._baseline.mean_frame
 
 
 class GiantResidualArray(GiantBackgroundArray):
-    """registered - footprints @ denoised - B; NaN where no recorded pixel landed."""
+    """registered - footprints @ least-squares traces - B; NaN where no recorded pixel landed."""
 
     def __init__(self, baseline: GiantBaseline, shape: tuple[int, int, int], registered: GiantRegisteredArray,
                  signals: SignalsArray):
@@ -415,6 +426,7 @@ class GiantResults(BaseResults):
         self._temporal_demixed = torch.from_numpy(fields.denoised)
         self._temporal_demixed_raw = torch.from_numpy(fields.least_squares)
         self._signals_array = SignalsArray.from_tensors(self._fov_shape, self._spatial_demixed, self._temporal_demixed)
+        self._signals_array_raw = SignalsArray.from_tensors(self._fov_shape, self._spatial_demixed, self._temporal_demixed_raw)
         self._shifts = fields.shifts
         self._discard_frames = fields.discard_frames
         self._baseline = None
@@ -432,6 +444,7 @@ class GiantResults(BaseResults):
         self._temporal_demixed = self._temporal_demixed.to(updated_device)
         self._temporal_demixed_raw = self._temporal_demixed_raw.to(updated_device)
         self._signals_array.to(updated_device)
+        self._signals_array_raw.to(updated_device)
         self._device = updated_device
 
     @property
@@ -486,15 +499,15 @@ class GiantResults(BaseResults):
 
     @property
     def fluctuating_background_array(self) -> GiantBackgroundArray | None:
-        """B, rebuilt from GIAnT-MATLAB's F0 (see the module docstring); None for subcell."""
+        """B less its mean over frames, rebuilt from GIAnT-MATLAB's F0 (see the module docstring); None for subcell."""
         return None if self._baseline is None else GiantBackgroundArray(self._baseline, self.shape)
 
     @property
     def raw_residual_array(self) -> GiantResidualArray | None:
-        """registered - footprints @ denoised - B; None for subcell."""
+        """registered - footprints @ least-squares traces - B; None for subcell."""
         if self._baseline is None:
             return None
-        return GiantResidualArray(self._baseline, self.shape, self._registered_array, self._signals_array)
+        return GiantResidualArray(self._baseline, self.shape, self._registered_array, self._signals_array_raw)
 
     def _compute_roi_averages(self) -> dict[str, np.ndarray]:
         """Each source's footprint-weighted average of B and of the residual, (sources, frames); footprints sum to one."""

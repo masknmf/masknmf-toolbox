@@ -160,6 +160,13 @@ class _CaimanRingModel:
     def background_frames(self, frame_ids: np.ndarray) -> np.ndarray:
         return self._to_frames(self.background_pixels(self.movie_pixels(frame_ids), frame_ids))
 
+    @property
+    def background_mean_frame(self) -> np.ndarray:
+        """B averaged over evenly spaced frames, (height, width); kept after the first use."""
+        if getattr(self, "_background_mean_frame", None) is None:
+            self._background_mean_frame = sample_mean_frame(self.background_frames, self._num_frames)
+        return self._background_mean_frame
+
 
 def _frame_indices(frame_indexer, num_frames: int) -> np.ndarray:
     if isinstance(frame_indexer, slice):
@@ -195,14 +202,25 @@ class _ChunkedFrames(LazyFrameLoader):
         return self._frames(_frame_indices(indices, self.shape[0]))
 
 
+def sample_mean_frame(frames, num_frames: int, num_frames_sample: int = 1000) -> np.ndarray:
+    """
+    The average of up to num_frames_sample evenly spaced frames, (height, width), with frames(frame_ids) giving
+    (k, height, width).
+    """
+    frame_ids = np.unique(np.linspace(0, num_frames - 1, min(num_frames, num_frames_sample)).round().astype(np.int64))
+    total = 0.0
+    for start in range(0, len(frame_ids), _ChunkedFrames.chunk_size):
+        total = total + frames(frame_ids[start:start + _ChunkedFrames.chunk_size]).sum(axis=0, dtype=np.float64)
+    return (total / len(frame_ids)).astype(np.float32)
+
+
 class CaimanBackgroundArray(_ChunkedFrames):
     """caiman's fluctuating (ring-model) background in masknmf's pixel order"""
 
     def __init__(self, ring_model: _CaimanRingModel, mean_zero: bool = False):
-        """mean_zero: subtract each pixel's average over all frames """
+        """mean_zero: subtract each pixel's average (ring_model.background_mean_frame)"""
         self._ring = ring_model
         self._mean_zero = mean_zero
-        self._mean_frame = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -210,14 +228,7 @@ class CaimanBackgroundArray(_ChunkedFrames):
 
     def _frames(self, frame_ids):
         frames = self._ring.background_frames(frame_ids)
-        if not self._mean_zero:
-            return frames
-        if self._mean_frame is None:                       # average over all frames, a chunk at a time
-            total = np.zeros(self.shape[1:], np.float64)
-            for start in range(0, self.shape[0], self.chunk_size):
-                total += self._ring.background_frames(np.arange(start, min(start + self.chunk_size, self.shape[0]))).sum(0)
-            self._mean_frame = (total / self.shape[0]).astype(np.float32)
-        return frames - self._mean_frame
+        return frames - self._ring.background_mean_frame if self._mean_zero else frames
 
 
 class CaimanResidualArray(_ChunkedFrames):
@@ -288,7 +299,7 @@ class CaimanResults(BaseResults):
             raw = None
         if raw is not None:
             try:
-                results = cls(path, device=device, movie=raw)
+                results = cls(path, device=device, movie=raw, background_mean_zero=True)
             except ValueError as e:
                 skipped.append(f"{e}; the movie is shown without a background or residual")
         return results, raw, skipped
@@ -308,7 +319,8 @@ class CaimanResults(BaseResults):
             accepted_only (bool): keep only the components caiman accepted (estimates/idx_components, set by evaluate_components). 
             movie (ArrayLike | np.ndarray | None): the movie caiman was fit on (its motion corrected, memory mapped movie), shaped (frames, height, width)
             residual_components (str): which components the residual subtracts, "all" or "accepted". "all" (the default)
-            background_mean_zero (bool): subtract each pixel's average over all frames from the fluctuating background,
+            background_mean_zero (bool): subtract each pixel's average (over up to 1000 evenly spaced frames) from the
+                fluctuating background; the residual is unchanged
             include_residual_traces (bool): if estimates/YrA was saved, expose C + YrA (caiman's raw trace of each
                 component, i.e. its denoised trace plus the residual projected onto its footprint) as
                 temporal_demixed_raw
@@ -462,18 +474,17 @@ class CaimanResults(BaseResults):
                 movie_avg[:, ids] = weights.T @ Y
                 background_avg[:, ids] = weights.T @ B
             subtracted_avg = np.asarray((weights.T @ self._A_f_residual) @ self._C_residual, np.float32)
-            self._roi_averages_cache = {"background": background_avg,
-                                        "residual": movie_avg - subtracted_avg - background_avg}
+            residual_avg = movie_avg - subtracted_avg - background_avg
+            if self._background_mean_zero:
+                background_avg -= (weights.T @ self._ring_model._to_pixels(self._ring_model.background_mean_frame[None])[:, 0])[:, None]
+            self._roi_averages_cache = {"background": background_avg, "residual": residual_avg}
         return self._roi_averages_cache
 
     @property
     def fluctuating_background_roi_averages(self) -> torch.Tensor | None:
         if self._ring_model is None:
             return None
-        average = self._compute_roi_averages()["background"]
-        if self._background_mean_zero:
-            average = average - average.mean(axis=1, keepdims=True)
-        return torch.from_numpy(average).to(self._device)
+        return torch.from_numpy(self._compute_roi_averages()["background"]).to(self._device)
 
     @property
     def residual_roi_averages(self) -> torch.Tensor | None:
