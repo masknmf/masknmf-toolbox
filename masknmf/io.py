@@ -501,7 +501,7 @@ class OpenedResults:
                 skipped.append(f"{source} shape {tuple(movie.shape)} does not match results shape {shape}; not used")
 
         stored = None
-        if path is not None and path.is_file() and not is_registration:
+        if path is not None and path.is_file() and h5py.is_hdf5(path) and not is_registration:
             with h5py.File(path, "r") as f:
                 stored = next((name for name in group_names_registration() if name in f), None)
                 frames = f[stored]["shifts"].shape[0] if stored is not None else None
@@ -557,7 +557,7 @@ class OpenedResults:
 
 def has_group(path: str | Path, group: str) -> bool:
     """Whether ``path`` is an hdf5 file holding ``group``."""
-    if not Path(path).is_file():
+    if not Path(path).is_file() or not h5py.is_hdf5(path):
         return False
     with h5py.File(path, "r") as f:
         return group in f

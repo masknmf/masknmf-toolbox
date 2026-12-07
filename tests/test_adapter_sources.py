@@ -290,6 +290,9 @@ def test_a_suite2p_plane_opens_with_its_data_bin_as_the_residuals_movie_and_its_
     assert opened.path == plane and opened.results.frame_rate == 7.5
     # stat.npy names the same plane
     assert OpenedResults.open(plane / "stat.npy").results.shape == (FRAMES, HEIGHT, WIDTH)
+    # the viewer resolves the results again with the path they came from, which is not an hdf5 file
+    resolved = OpenedResults.resolve(opened.results, plane / "stat.npy")
+    assert resolved.path == plane / "stat.npy" and resolved.shifts.shape == (FRAMES, 2)
 
 
 def test_raw_traces_of_a_suite2p_plane_are_the_least_squares_fit_of_its_footprints_to_the_movie_minus_its_neuropil(plane):
