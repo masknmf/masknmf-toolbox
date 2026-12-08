@@ -55,7 +55,7 @@ class GlutamateCalciumSpinePipeline(BasePipeline):
                  device_memory_gb: float | None = None,
                  host_memory_gb: float | None = None,
                  reference_temporal_avg_factor: int = 2,
-                 reference_spatial_avg_factor: int = 4):
+                 reference_spatial_avg_factor: int = 2):
         """
         reference_temporal_avg_factor and reference_spatial_avg_factor set the averaging of the plain PMD compression
         of the reference channel that the registration template and shifts are estimated on.
