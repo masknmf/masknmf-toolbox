@@ -97,6 +97,20 @@ def test_a_selection_in_either_viewer_selects_and_plots_its_pair(viewer):
     assert "no suite2p 1 match" in b._selection_status()
 
 
+def test_following_a_selection_gives_both_panels_one_view(viewer):
+    a, b = viewer.viewers
+    a._toggle_follow()
+    positions = []
+    for vis, k in ((a, 1), (b, 2)):  # a pair at (10, 13), then b's signal at (12, 3), which has no pair
+        vis.group_clear()
+        vis._select_component(k)
+        states = [v._fov_subplot.camera.get_state() for v in (a, b)]
+        np.testing.assert_allclose(states[0]["position"], states[1]["position"])
+        assert (states[0]["width"], states[0]["height"]) == (states[1]["width"], states[1]["height"])
+        positions.append(states[0]["position"])
+    assert not np.allclose(positions[0], positions[1])
+
+
 def test_a_group_plots_every_pair_first_pipeline_first(viewer):
     a, b = viewer.viewers
     a.group_clear()

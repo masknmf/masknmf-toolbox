@@ -319,6 +319,13 @@ class _PipelineVis(SingleSessionDemixingVis):
             return list(self.pieces[k])
         return [] if self.host[k] < 0 else [int(self.host[k])]
 
+    def _center_on(self, component: int):
+        """Center our panel on ``component`` and give the partner's panel the same view."""
+        super()._center_on(component)
+        ## NOTE: the shared controller moves both cameras only on mouse input, not when one is set from code
+        if self.partner is not None:
+            self.partner._fov_subplot.camera.set_state(self._fov_subplot.camera.get_state())
+
     def _mirror(self):
         """
         Select in the partner the signals that go with our selection and group (:meth:`_partners`), and plot them. A
@@ -339,8 +346,8 @@ class _PipelineVis(SingleSessionDemixingVis):
             if partner._active_component is not None:
                 partner._order.reveal(active)
                 partner._scroll_to_current = True
-                if self._follow or partner._follow:
-                    partner._center_on(active)
+            if partner._follow and not self._follow and self._active_component is not None:
+                self._center_on(self._active_component)
             partner._sync_highlight()
             partner._update_traces()
         finally:
