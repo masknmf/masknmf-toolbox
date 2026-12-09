@@ -116,6 +116,23 @@ def test_results_holding_only_the_kept_frames_open_with_the_raw_movie_cut_to_the
     np.testing.assert_array_equal(opened.shifts, registration.shifts.cpu().numpy())
 
 
+def test_results_of_the_first_frames_open_with_the_whole_recording_cut_to_them(movie, tmp_path):
+    num_frames_run = movie.shape[0] - 20
+    ophys = masknmf.arrays.OphysArray(movie[:num_frames_run], negative_indicator=False)
+    corrector = masknmf.RigidMotionCorrector(max_shifts=(2, 2), device="cpu")
+    corrector.compute_template(ophys)
+    registration = corrector.motion_correct(ophys)
+    registration.export(tmp_path / "results.hdf5")
+    ophys.export(tmp_path / "results.hdf5")
+    masknmf.CompressStrategy(block_sizes=(16, 16), device="cpu").compress(registration).export(tmp_path / "results.hdf5")
+    tifffile.imwrite(tmp_path / "movie.tif", movie)
+
+    opened = OpenedResults.open(tmp_path / "results.hdf5", raw=tmp_path / "movie.tif")
+    assert opened.skipped == []
+    assert tuple(opened.raw.shape) == (num_frames_run, *movie.shape[1:])
+    np.testing.assert_allclose(opened.raw[-3:].cpu().numpy(), movie[num_frames_run - 3:num_frames_run])
+
+
 def test_a_movie_sliced_by_hand_does_not_line_up_with_the_whole_recording_beside_it(movie, tmp_path):
     corrector = masknmf.RigidMotionCorrector(max_shifts=(2, 2), device="cpu")
     corrector.compute_template(movie[20:])
