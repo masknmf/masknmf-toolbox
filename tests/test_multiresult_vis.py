@@ -55,14 +55,14 @@ def test_footprints_over_other_fields_of_view_do_not_pair():
         footprint_cosine(sparse_footprints([(4, 5)]), torch.sparse_coo_tensor(size=(10, 1)))
 
 
-@pytest.fixture
-def viewer(tmp_path):
+def open_suite2p_pair(tmp_path, centers_a, centers_b):
+    """Two suite2p planes with rois at ``centers_a`` and ``centers_b`` in a MultiResultDemixingVis, shown offscreen."""
     from rendercanvas.offscreen import RenderCanvas
 
     import masknmf
 
-    write_suite2p_plane(tmp_path / "a" / "plane0", [(4, 5), (10, 13)], seed=1)
-    write_suite2p_plane(tmp_path / "b" / "plane0", [(10, 13), (4, 5), (12, 3)], seed=2)
+    write_suite2p_plane(tmp_path / "a" / "plane0", centers_a, seed=1)
+    write_suite2p_plane(tmp_path / "b" / "plane0", centers_b, seed=2)
     viewer = masknmf.MultiResultDemixingVis(
         [tmp_path / "a" / "plane0", tmp_path / "b" / "plane0"],
         canvas=RenderCanvas(size=(1400, 900), pixel_ratio=1),
@@ -70,6 +70,11 @@ def viewer(tmp_path):
     viewer.show()
     # NOTE: no close(): fastplotlib 0.7's Figure.close reads _recording, which only a recording sets
     return viewer
+
+
+@pytest.fixture
+def viewer(tmp_path):
+    return open_suite2p_pair(tmp_path, [(4, 5), (10, 13)], [(10, 13), (4, 5), (12, 3)])
 
 
 def labels(vis) -> list[str]:
@@ -167,3 +172,83 @@ def test_results_of_another_shape_are_placed_on_the_first_by_the_alignment(tmp_p
     footprints = placed.results.spatial_demixed.to_dense().numpy().T.reshape(-1, HEIGHT, WIDTH)
     assert [tuple(np.argwhere(f > 0).mean(0)) for f in footprints] == [(4.0, 5.0), (10.0, 13.0)]
     assert not placed.results.temporal_demixed[:3].any()
+
+
+def test_match_and_on_cells_show_signal_ids(viewer):
+    a, b = viewer.viewers
+    assert [b._format_cell("match", j) for j in range(3)] == ["1", "0", ""]
+    assert [b._format_cell("on", j) for j in range(3)] == ["1", "0", ""]
+    assert a._format_cell("sim", 0) == f"{a.similarity[0]:.3g}"
+    b._order.columns["match"] = np.array([1041.0, 0.0, np.nan])
+    assert b._format_cell("match", 0) == "1041"
+
+
+def test_the_signals_tab_draws_the_picked_table_under_one_switch(viewer, monkeypatch):
+    import masknmf.visualization.demixing_vis as demixing_vis
+
+    a, b = viewer.viewers
+    drawn = []
+    draw_roi_table = demixing_vis.draw_roi_table
+    monkeypatch.setattr(demixing_vis, "draw_roi_table", lambda order, *args, **kwargs: drawn.append(order) or draw_roi_table(order, *args, **kwargs))
+    ## NOTE: the Curation tab is the one open on the first frame, so it draws the Signals tab here
+    monkeypatch.setattr(a, "_draw_roi_tools", a._draw_signal_tab)
+    for table_partner, order in ((False, a._order), (True, b._order)):
+        a._table_partner = table_partner
+        drawn.clear()
+        a.figure.canvas.draw()
+        assert drawn and all(o is order for o in drawn)
+
+
+def test_hotspots_are_centroids_of_both_linked_within_10_px_with_3_of_one_pipeline():
+    from masknmf.visualization.multiresult_vis import find_hotspots
+
+    centroids_a = np.array([[0.0, 0.0], [50.0, 50.0], [100.0, 100.0], [100.0, 108.0], [100.0, 116.0]])
+    centroids_b = np.array([[0.0, 9.0], [0.0, 18.0], [0.0, 27.0], [50.0, 55.0], [200.0, 200.0]])
+    hotspot_a, hotspot_b = find_hotspots(centroids_a, centroids_b)
+    ## the chain at row 0 holds 3 b signals and 4 in all, the one at row 100 3 a signals; the pair at 50 is too few
+    assert hotspot_a.tolist() == [0, -1, 1, 1, 1]
+    assert hotspot_b.tolist() == [0, 0, 0, -1, -1]
+
+
+def test_the_show_choices_keep_split_low_r_unpaired_and_hotspot_rows(tmp_path):
+    ## b 3 sits 2 px beside b 1 on a 0: unpaired, a piece of a 0; b 2 is near nothing it overlaps
+    viewer = open_suite2p_pair(tmp_path, [(4, 5), (10, 13)], [(10, 13), (4, 5), (12, 3), (4, 7)])
+    a, b = viewer.viewers
+    assert a.pieces == [[1, 3], [0]] and b.host.tolist() == [1, 0, -1, 0]
+    assert [a._format_cell("pieces", k) for k in range(2)] == ["2", "1"]
+    assert np.isfinite(a._order.columns["r"]).all()
+    rows = lambda vis, name: np.flatnonzero(vis._preset_rows[name]).tolist()
+    assert rows(a, "split") == [0] and rows(b, "split") == [1, 3]
+    assert rows(a, "unpaired") == [] and rows(b, "unpaired") == [2]
+    assert rows(a, "low r") == np.flatnonzero(a.correlation < 0.5).tolist()
+    assert rows(a, "hotspots") == [0, 1] and rows(b, "hotspots") == [0, 1, 2, 3]
+    b._apply_preset("unpaired")
+    assert b._order.order.tolist() == [2] and b._order.sort_by == "sim"
+    b._apply_preset("all")
+    assert sorted(b._order.order.tolist()) == [0, 1, 2, 3]
+    a._table_partner = True
+    a.figure.canvas.draw()
+
+
+def test_a_selection_the_show_choice_hides_puts_the_table_back_on_all(tmp_path):
+    viewer = open_suite2p_pair(tmp_path, [(4, 5), (10, 13)], [(10, 13), (4, 5), (12, 3), (4, 7)])
+    a, b = viewer.viewers
+    a._apply_preset("split")
+    a.group_clear()
+    a._select_component(1)
+    assert a._preset == "all" and a._order.current == 1
+    b._apply_preset("unpaired")
+    a._select_component(0)
+    assert b._preset == "all" and b._order.current == b._active_component == 1
+    b._apply_preset("unpaired")
+    assert b._active_component == b._order.current == 2
+
+
+def test_the_status_counts_pieces_beside_a_pair_as_more(tmp_path):
+    viewer = open_suite2p_pair(tmp_path, [(4, 5), (10, 13)], [(10, 13), (4, 5), (12, 3), (4, 7)])
+    a, _b = viewer.viewers
+    a.group_clear()
+    a._select_component(0)
+    assert "1 more suite2p 2 pieces: 3" in a._selection_status()
+    a.match[0] = -1
+    assert "; 2 suite2p 2 pieces: 1, 3" in a._selection_status()

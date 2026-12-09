@@ -7,6 +7,8 @@ import numpy as np
 import scipy.ndimage
 import scipy.optimize
 import scipy.sparse
+import scipy.sparse.csgraph
+import scipy.spatial
 import torch
 from imgui_bundle import imgui
 
@@ -41,6 +43,20 @@ _FRACTION_OF_PEAK_CENTROID = 0.2  # common.FRACTION_OF_PEAK_CENTROID, for the fi
 # figure_hotspot_union.MIN_COSINE_GROUP: an unpaired signal this similar to its most similar signal of the other
 # pipeline is a piece of it, so a source one pipeline splits shows as one signal and its pieces
 _MIN_COSINE_PIECE = 0.3
+# voltage_comparison.find_clusters, the hotspots of hotspot_spikes: both pipelines' centroids linked within this radius,
+# kept when either pipeline has this many signals in the group
+_RADIUS_HOTSPOT_PX = 10.0
+_MIN_SIGNALS_HOTSPOT = 3
+# the Signals table's "show" choices: each keeps some rows and sorts them by a column, ascending or not
+_PRESETS = {
+    "all": None,
+    "split": ("pieces", False),
+    "low r": ("r", True),
+    "unpaired": ("sim", False),
+    "hotspots": ("spot", True),
+}
+# Signals table columns holding signal ids or counts, printed as whole numbers
+_INTEGER_COLUMNS = ("match", "on", "pieces", "spot")
 
 
 def _footprint_matrix(spatial: torch.Tensor) -> scipy.sparse.csc_matrix:
@@ -111,12 +127,27 @@ def match_components(
     rows, cols = scipy.optimize.linear_sum_assignment(allowed, maximize=True)
     keep = allowed[rows, cols] > 0
     rows, cols = rows[keep], cols[keep]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        standardized_a = (traces_a[:, rows] - traces_a[:, rows].mean(0)) / traces_a[:, rows].std(0)
-        standardized_b = (traces_b[:, cols] - traces_b[:, cols].mean(0)) / traces_b[:, cols].std(0)
-    correlation = (standardized_a * standardized_b).mean(0)
+    correlation = correlate_columns(traces_a[:, rows], traces_b[:, cols])
     keep = correlation >= min_correlation
     return rows[keep], cols[keep], correlation[keep], int(rows.size)
+
+
+def correlate_columns(traces_a: np.ndarray, traces_b: np.ndarray) -> np.ndarray:
+    """Pearson correlation of each column of (frames, n) ``traces_a`` with the same column of ``traces_b``, (n,)."""
+    with np.errstate(invalid="ignore", divide="ignore"):
+        standardized_a = (traces_a - traces_a.mean(0)) / traces_a.std(0)
+        standardized_b = (traces_b - traces_b.mean(0)) / traces_b.std(0)
+    return (standardized_a * standardized_b).mean(0)
+
+
+def compute_centroids(spatial: torch.Tensor, width: int, fraction: float = 0.0) -> np.ndarray:
+    """(signals, 2) weighted (row, col) centroids, over the pixels at ``fraction`` of each footprint's peak or above."""
+    matrix = _footprint_matrix(spatial)
+    peaks = matrix.max(axis=0).toarray().ravel()
+    matrix = matrix.multiply(matrix >= fraction * peaks[None, :]).tocsc()
+    rows_pixel, cols_pixel = np.divmod(np.arange(matrix.shape[0]), width)
+    weight = np.maximum(np.asarray(matrix.sum(axis=0)).ravel(), 1e-12)
+    return np.stack([matrix.T @ rows_pixel / weight, matrix.T @ cols_pixel / weight], axis=1)
 
 
 def match_centroids(spatial_a: torch.Tensor, spatial_b: torch.Tensor, width: int) -> tuple[np.ndarray, np.ndarray]:
@@ -130,18 +161,34 @@ def match_centroids(spatial_a: torch.Tensor, spatial_b: torch.Tensor, width: int
     tuple
         Paired rows (a) and columns (b).
     """
-    centroids = []
-    for spatial, fraction in ((spatial_a, _FRACTION_OF_PEAK_CENTROID), (spatial_b, 0.0)):
-        matrix = _footprint_matrix(spatial)
-        peaks = matrix.max(axis=0).toarray().ravel()
-        matrix = matrix.multiply(matrix >= fraction * peaks[None, :]).tocsc()
-        rows_pixel, cols_pixel = np.divmod(np.arange(matrix.shape[0]), width)
-        weight = np.maximum(np.asarray(matrix.sum(axis=0)).ravel(), 1e-12)
-        centroids.append(np.stack([matrix.T @ rows_pixel / weight, matrix.T @ cols_pixel / weight], axis=1))
+    centroids = (compute_centroids(spatial_a, width, _FRACTION_OF_PEAK_CENTROID), compute_centroids(spatial_b, width))
     distances = np.linalg.norm(centroids[0][:, None] - centroids[1][None], axis=-1)  ## (signals_a, signals_b)
     rows, cols = scipy.optimize.linear_sum_assignment(np.where(distances <= _DISTANCE_MATCH_MAX_PX, distances, 1e6))
     keep = distances[rows, cols] <= _DISTANCE_MATCH_MAX_PX
     return rows[keep], cols[keep]
+
+
+def find_hotspots(centroids_a: np.ndarray, centroids_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Hotspots: groups of both pipelines' centroids linked within ``_RADIUS_HOTSPOT_PX`` (single linkage), kept when
+    either pipeline has ``_MIN_SIGNALS_HOTSPOT`` signals in the group (``voltage_comparison.find_clusters``).
+
+    Returns
+    -------
+    tuple
+        The hotspot of each a and each b signal, -1 for none; hotspots are numbered by signal count, largest 0.
+    """
+    points = np.vstack([centroids_a, centroids_b])
+    pairs = scipy.spatial.cKDTree(points).query_pairs(r=_RADIUS_HOTSPOT_PX, output_type="ndarray")
+    graph = scipy.sparse.coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(points), len(points)))
+    _, labels = scipy.sparse.csgraph.connected_components(graph, directed=False)
+    labels_a, labels_b = labels[: len(centroids_a)], labels[len(centroids_a) :]
+    counts_a, counts_b = (np.bincount(labels_side, minlength=len(points)) for labels_side in (labels_a, labels_b))
+    kept = np.flatnonzero(np.maximum(counts_a, counts_b) >= _MIN_SIGNALS_HOTSPOT)
+    kept = kept[np.argsort(-(counts_a + counts_b)[kept], kind="stable")]
+    number = np.full(len(points), -1)
+    number[kept] = np.arange(len(kept))
+    return number[labels_a], number[labels_b]
 
 
 def compute_spike_band(traces: np.ndarray) -> np.ndarray:
@@ -194,6 +241,9 @@ class _PipelineVis(SingleSessionDemixingVis):
         self._pair_colors = None
         self._mirroring = False
         self._table_partner = False  # the Signals tab lists the partner's signals
+        self.hotspot = None  # (signals,) the hotspot of each signal (find_hotspots), -1 none
+        self._preset = "all"  # the Signals table's "show" choice (_PRESETS)
+        self._preset_rows = {}  # each _PRESETS name -> (signals,) bool, the rows it keeps; set by pair_viewers
         super().__init__(*args, **kwargs)
 
     def _build_widget(self, sources, order, frame_timings):
@@ -252,6 +302,11 @@ class _PipelineVis(SingleSessionDemixingVis):
             pair_viewers(self if self._first else self.partner, self.partner if self._first else self)
 
     def _sync_highlight(self):
+        k = self._active_component
+        if k is not None and self._order is not None and self._order.keep is not None and not self._order.keep[k]:
+            ## NOTE: a selection the "show" choice hides would leave the table cursor on another row
+            self._apply_preset("all")
+            self._order.goto(k)
         super()._sync_highlight()
         self._mirror()
 
@@ -379,27 +434,72 @@ class _PipelineVis(SingleSessionDemixingVis):
         else:
             pair = f"no {self.partner.pipeline} match (best similarity {self.similarity[k]:.2f})"
         pieces = [] if not self._first else [j for j in self.pieces[k] if j != self.match[k]]
-        split = f"; {len(pieces)} more {self.partner.pipeline} pieces: {', '.join(map(str, pieces))}" if pieces else ""
+        more = " more" if j >= 0 else ""
+        split = f"; {len(pieces)}{more} {self.partner.pipeline} pieces: {', '.join(map(str, pieces))}" if pieces else ""
         return f"{self.pipeline}: {status}; {pair}{split}"
 
     def _draw_signal_tab(self):
         """A switch between the two pipelines' tables over the table it picks."""
+        if not self._first:
+            super()._draw_signal_tab()
+            return
         for side, viewer in enumerate((self, self.partner)):
             if side:
                 imgui.same_line()
             if imgui.radio_button(f"{viewer.pipeline}##table{side}", self._table_partner == bool(side)):
                 self._table_partner = bool(side)
         tooltip("the Signals table of either pipeline; picking a row selects its pair in the other panel too")
+        viewer = self.partner if self._table_partner else self
+        if viewer._preset_rows:
+            imgui.set_next_item_width(imgui.get_font_size() * 10)
+            labels = {name: f"{name} ({int(rows.sum())})" for name, rows in viewer._preset_rows.items()}
+            if imgui.begin_combo("show##preset", labels[viewer._preset]):
+                for name in _PRESETS:
+                    if imgui.selectable(labels[name], name == viewer._preset)[0]:
+                        viewer._apply_preset(name)
+                imgui.end_combo()
+            tooltip(
+                f"split: {self.pipeline} signals with two or more {self.partner.pipeline} signals on them, or those signals\n"
+                f"low r: pairs whose traces correlate below {_MIN_CORRELATION}\n"
+                "unpaired: signals that are no pair and no piece, most similar first\n"
+                f"hotspots: signals in groups of centroids within {_RADIUS_HOTSPOT_PX:g} px holding {_MIN_SIGNALS_HOTSPOT} or more of one\n"
+                "pipeline, largest group first (the paper's hotspots)"
+            )
         if self._table_partner:
-            SingleSessionDemixingVis._draw_signal_tab(self.partner)
+            self.partner._draw_signal_tab()
         else:
             super()._draw_signal_tab()
 
+    def _apply_preset(self, name: str):
+        """
+        Keep the rows of the "show" choice ``name`` and sort them by its column (``_PRESETS``). A selection it hides
+        moves to its first row.
+        """
+        self._preset = name
+        self._order.keep = None if _PRESETS[name] is None else self._preset_rows[name]
+        if _PRESETS[name] is not None:
+            self._order.sort_by, self._order.ascending = _PRESETS[name]
+        self._order.rebuild()
+        self._scroll_to_current = True
+        k = self._active_component
+        if k is not None and self._order.keep is not None and not self._order.keep[k] and len(self._order.order):
+            self._order.pos = 0
+            ## NOTE: cleared first, or group_clear's highlight would find it hidden and put the table back on "all"
+            self._active_component = None
+            self.group_clear()
+            self._select_component(self._order.current)
+
     def _step(self, delta: int):
         if self._table_partner:
-            SingleSessionDemixingVis._step(self.partner, delta)
+            self.partner._step(delta)
         else:
             super()._step(delta)
+
+    def _format_cell(self, name: str, item) -> str:
+        if name in _INTEGER_COLUMNS and isinstance(item, int) and item not in self._rois:
+            value = self._order.columns[name][item]
+            return "" if np.isnan(value) else f"{int(value)}"
+        return super()._format_cell(name, item)
 
     def _draw_side_panel(self):
         super()._draw_side_panel()
@@ -454,8 +554,10 @@ def pair_viewers(a: _PipelineVis, b: _PipelineVis):
     Pair ``a``'s and ``b``'s signals by the paper's rule for ``b``'s pipeline (``_TRACE_RULES``, :func:`match_centroids`
     for suite2p, :func:`match_footprints` otherwise) and find ``b``'s pieces of each ``a`` signal (:func:`find_pieces`).
     A pair takes ``a``'s id color in both, a piece its ``a`` signal's, any other signal is gray. Each Signals table gets
-    "sim" (sorted ascending, the worst pairs first), "match", "r" when traces are checked, and ``b``'s "on" (its pair or
-    the ``a`` signal it is a piece of). Both pipelines' shifts share the shift panel, ``b``'s darker.
+    "sim" (sorted ascending, the worst pairs first), "match", "r" (the pair's trace correlation, on the traces the rule
+    checks or else the demixed traces), ``a``'s "pieces" (``b`` signals on it), ``b``'s "on" (its pair or the ``a``
+    signal it is a piece of) and "spot" (its hotspot, :func:`find_hotspots`), and the "show" choices of ``_PRESETS``.
+    Both pipelines' shifts share the shift panel, ``b``'s darker.
     """
     pipeline_b = getattr(b.demixing_results, "pipeline", "masknmf")
     rule = _TRACE_RULES.get(pipeline_b, "centroid" if pipeline_b == "suite2p" else "footprint")
@@ -468,13 +570,23 @@ def pair_viewers(a: _PipelineVis, b: _PipelineVis):
         rows, cols = match_centroids(spatial_a, spatial_b, width=int(a.demixing_results.shape[2]))
     else:
         rows, cols = match_footprints(cosine, a._min_similarity)
+    if rule not in ("calcium", "voltage"):
+        correlation = correlate_columns(
+            a.demixing_results.temporal_demixed[:, torch.as_tensor(rows)].double().cpu().numpy(),
+            b.demixing_results.temporal_demixed[:, torch.as_tensor(cols)].double().cpu().numpy(),
+        )
     a.match, b.match = np.full(cosine.shape[0], -1, np.int64), np.full(cosine.shape[1], -1, np.int64)
     a.match[rows], b.match[cols] = cols, rows
     a.similarity, b.similarity = cosine.max(axis=1, initial=0.0), cosine.max(axis=0, initial=0.0)
     a.similarity[rows] = b.similarity[cols] = cosine[rows, cols]
     a.correlation, b.correlation = np.full(cosine.shape[0], np.nan), np.full(cosine.shape[1], np.nan)
-    a.correlation[rows] = b.correlation[cols] = correlation if rule in ("calcium", "voltage") else np.nan
+    a.correlation[rows] = b.correlation[cols] = correlation
     a.pieces, b.host = find_pieces(cosine, a.match, b.match)
+    width = int(a.demixing_results.shape[2])
+    a.hotspot, b.hotspot = find_hotspots(
+        compute_centroids(spatial_a, width, _FRACTION_OF_PEAK_CENTROID), compute_centroids(spatial_b, width)
+    )
+    num_pieces = np.array([len(pieces) for pieces in a.pieces], np.float64)
     palette = np.array([a._footprints.color(k) for k in range(len(a._footprints))], np.float32).reshape(-1, 3)
     for viewer, own in ((a, a.match), (b, b.host)):
         colors = np.tile(np.asarray(_UNMATCHED_COLOR, np.float32), (len(own), 1))
@@ -483,14 +595,25 @@ def pair_viewers(a: _PipelineVis, b: _PipelineVis):
         viewer._pair_colors = colors
         if viewer._color_by == "signal id":
             viewer._footprints.colors = colors
-        names, columns = ["sim", "match"], [viewer.similarity, np.where(viewer.match >= 0, viewer.match, np.nan)]
-        if rule in ("calcium", "voltage"):
-            names.append("r")
-            columns.append(viewer.correlation)
-        if viewer is b:
-            names.append("on")
-            columns.append(np.where(b.host >= 0, b.host, np.nan))
+        names = ["sim", "match", "r", "pieces" if viewer is a else "on", "spot"]
+        columns = [
+            viewer.similarity,
+            np.where(viewer.match >= 0, viewer.match, np.nan),
+            viewer.correlation,
+            num_pieces if viewer is a else np.where(b.host >= 0, b.host, np.nan),
+            np.where(viewer.hotspot >= 0, viewer.hotspot, np.nan),
+        ]
         viewer.add_cell_stats(CellStats(tuple(names), np.column_stack(columns)))
+        with np.errstate(invalid="ignore"):
+            low_r = viewer.correlation < _MIN_CORRELATION
+        viewer._preset_rows = {
+            "all": np.ones(len(own), bool),
+            "split": num_pieces >= 2 if viewer is a else (b.host >= 0) & (num_pieces[np.maximum(b.host, 0)] >= 2),
+            "low r": low_r,
+            "unpaired": (a.match < 0) & (num_pieces == 0) if viewer is a else b.host < 0,
+            "hotspots": viewer.hotspot >= 0,
+        }
+        viewer._apply_preset(viewer._preset)
         SingleSessionDemixingVis._sync_highlight(viewer)
     shifts = [
         (f"{viewer.pipeline} {label}", trace, tuple(c * (_SECOND_SHADE if side else 1.0) for c in rgb))
@@ -508,7 +631,8 @@ def pair_viewers(a: _PipelineVis, b: _PipelineVis):
     num_split = sum(len(pieces) > 1 for pieces in a.pieces)
     display(
         f"{int((a.match >= 0).sum())} pairs ({rules[rule]}): {len(a.match)} {a.pipeline} and {len(b.match)} {b.pipeline} signals; "
-        f"{num_split} {a.pipeline} signals with more than one {b.pipeline} piece (similarity >= {_MIN_COSINE_PIECE})"
+        f"{num_split} {a.pipeline} signals with more than one {b.pipeline} piece (similarity >= {_MIN_COSINE_PIECE}); "
+        f"{int(a.hotspot.max(initial=-1)) + 1} hotspots"
     )
 
 
@@ -580,8 +704,10 @@ class MultiResultDemixingVis:
     over its standard deviation (pipelines' trace units differ). A pair takes the first pipeline's id color in both
     panels, a piece its first-pipeline signal's, any other signal is gray. Each Signals table gets "sim" (similarity to
     the paired signal, or to the most similar one when unpaired), sorted ascending so the worst pairs come first,
-    "match" (the paired signal's id), "r" (trace correlation of the pair, when the rule checks it) and the second
-    pipeline's "on" (its pair, or the signal it is a piece of). The panels pan and zoom together and
+    "match" (the paired signal's id), "r" (trace correlation of the pair), the first pipeline's "pieces" (the second's
+    signals on it), the second pipeline's "on" (its pair, or the signal it is a piece of) and "spot" (its hotspot: centroids
+    of both within 10 px, the paper's ``find_clusters``). "show" over the table keeps the split signals, the pairs with
+    low r, the unpaired signals or the hotspots. The panels pan and zoom together and
     share the time slider; both pipelines' shifts share the shift panel. Curation, Demix and File > load results act on
     the first pipeline, and the pairing is redone after it reloads.
 
