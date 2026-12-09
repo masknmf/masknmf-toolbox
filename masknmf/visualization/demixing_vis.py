@@ -325,7 +325,10 @@ class SingleSessionDemixingVis:
         opened = masknmf.io.OpenedResults.resolve(demixing_results, results_path, raw=raw, registered=registered, shifts=shifts,
                                                   device=device)
         self._load(opened, frame_timings, ref_range, cell_stats, cell_order)
+        self._add_tools()
 
+    def _add_tools(self):
+        """Turn off the panels' tooltips and toolbars and dock the Tools window on the right."""
         for subplot in self._ndw_fov.figure:
             subplot.tooltip.enabled = False
             subplot.toolbar = False
@@ -470,38 +473,7 @@ class SingleSessionDemixingVis:
         order = [self._panel_names.get(name, name) for name in _DEFAULT_ORDER]
         order = [name for name in order if name in movies]
         if first:
-            # one panel per movie, up to three, each switchable to any of them; they open in _DEFAULT_ORDER
-            self._panels = OrderedDict()
-            for i, name in enumerate(order[:3], start=1):
-                self._panels[str(i)] = SwitchableArray(sources, self._shape)
-                self._panels[str(i)].current = name
-            n = len(self._panels)
-            self._video_extents = {name: (i / n, (i + 1) / n, 0.0, 1.0) for i, name in enumerate(self._panels)}
-            self._ndw_fov = fpl.NDWidget(
-                self._ref_range,
-                extents=self._video_extents,
-                names=[*self._panels],
-                controller_ids=[
-                    tuple(self._panels),
-                ],
-                size=(1200, 800),
-                canvas=self._canvas,
-            )
-            self._reference_index = self._ndw_fov.indices
-            self._panel_graphics = OrderedDict()
-            self._colorbars = {}
-            for name, array in self._panels.items():
-                self._panel_graphics[name] = self._ndw_fov[name].add_nd_image(
-                    array, ["time", "m", "n"], ["m", "n"], slider_maps={"time": frame_slider_map(frame_timings)},
-                    compute_histogram=False,
-                    # NOTE: limits given here keep fastplotlib from computing its own; _fit_panel sets the real ones
-                    graphic_kwargs={"vmin": 0.0, "vmax": 1.0}, name=name,
-                )
-                self._fit_panel(name)
-                self._ndw_fov.figure[name].title = array.current
-            self._fov_subplot = self._ndw_fov.figure[next(iter(self._panels))]
-            self._ndw_fov.figure.set_imgui_right_click(SourceRightClickMenu(self._panel_choices, self._set_source))
-            self._summary = SummaryImageViewer(self._ndw_fov.figure, title="Static images")
+            self._build_widget(sources, order, frame_timings)
         else:
             if frames_changed:
                 # the slider's range for the new length, its index back at the start before the panels change
@@ -547,21 +519,62 @@ class SingleSessionDemixingVis:
         # no autofit: the zoom set on one signal's traces is kept while selecting others
         panels = (*(("shift (px)",) if self._shift_lines else ()), *(("traces",) if self._pmd_array is not None or self._has_ac else ()))
         if first:
-            self._traces = TracePlot(panels, self._shape[0], frame_timings, autofit=False, time_unit=self._time_unit)
-            self._traces.dock(self._ndw_fov.figure, size=440 if self._shift_lines else 320, menu=self._draw_file_menu)
+            self._build_traces(panels, frame_timings)
         else:
             self._traces.reset(panels, self._shape[0], frame_timings)
         self._set_trace_mode("normal")
         if self._shift_lines:
             self._traces.set("shift (px)", self._shift_lines)
-        if first:
-            self._traces.link(self.reference_index)
 
         self._make_contours()
 
         self._bind_click_handlers()
         if self._has_ac and len(self._footprints):
             self._select_component(0)
+
+    def _build_widget(self, sources: OrderedDict, order: list, frame_timings: np.ndarray):
+        """Open the figure: one panel per movie, up to three, each switchable to any of ``sources``, in ``order``."""
+        self._panels = OrderedDict()
+        for i, name in enumerate(order[:3], start=1):
+            self._panels[str(i)] = SwitchableArray(sources, self._shape)
+            self._panels[str(i)].current = name
+        n = len(self._panels)
+        self._video_extents = {name: (i / n, (i + 1) / n, 0.0, 1.0) for i, name in enumerate(self._panels)}
+        self._ndw_fov = fpl.NDWidget(
+            self._ref_range,
+            extents=self._video_extents,
+            names=[*self._panels],
+            controller_ids=[
+                tuple(self._panels),
+            ],
+            size=(1200, 800),
+            canvas=self._canvas,
+        )
+        self._reference_index = self._ndw_fov.indices
+        self._add_panels(frame_timings)
+        self._ndw_fov.figure.set_imgui_right_click(SourceRightClickMenu(self._panel_choices, self._set_source))
+        self._summary = SummaryImageViewer(self._ndw_fov.figure, title="Static images")
+
+    def _add_panels(self, frame_timings: np.ndarray):
+        """Put each of ``_panels``' movies on its subplot of the figure, at fitted color limits and titled by the movie."""
+        self._panel_graphics = OrderedDict()
+        self._colorbars = {}
+        for name, array in self._panels.items():
+            self._panel_graphics[name] = self._ndw_fov[name].add_nd_image(
+                array, ["time", "m", "n"], ["m", "n"], slider_maps={"time": frame_slider_map(frame_timings)},
+                compute_histogram=False,
+                # NOTE: limits given here keep fastplotlib from computing its own; _fit_panel sets the real ones
+                graphic_kwargs={"vmin": 0.0, "vmax": 1.0}, name=name,
+            )
+            self._fit_panel(name)
+            self._ndw_fov.figure[name].title = array.current
+        self._fov_subplot = self._ndw_fov.figure[next(iter(self._panels))]
+
+    def _build_traces(self, panels: tuple, frame_timings: np.ndarray):
+        """Dock the trace plot over the panels, its playhead following the time slider."""
+        self._traces = TracePlot(panels, self._shape[0], frame_timings, autofit=False, time_unit=self._time_unit)
+        self._traces.dock(self._ndw_fov.figure, size=440 if self._shift_lines else 320, menu=self._draw_file_menu)
+        self._traces.link(self.reference_index)
 
     def _make_footprints(self):
         self._footprints = FootprintSet.from_sparse(

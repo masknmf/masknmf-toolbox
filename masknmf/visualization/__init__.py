@@ -11,5 +11,6 @@ __all__ = [
     "MotionCorrectionVis",
     "SingleSessionDemixingVis",
     "MultiSessionDemixingVis",
+    "MultiResultDemixingVis",
     "ClassificationVis"
 ]

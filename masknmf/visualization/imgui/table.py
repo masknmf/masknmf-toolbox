@@ -2,6 +2,8 @@
 
 from typing import Callable, Container, Optional, Sequence
 
+import sys
+
 import numpy as np
 from imgui_bundle import imgui
 
@@ -93,6 +95,22 @@ class RoiOrder:
             self.rebuild()
         self.goto(item)
         return cleared
+
+
+def held_modifiers() -> tuple[bool, bool]:
+    """
+    Returns (ctrl, shift) as held now: from Qt when the canvas is Qt, else imgui's key state.
+
+    imgui's ``key_ctrl`` / ``key_shift`` stay set after the key is released in another window, since the canvas never
+    passes that key up to imgui; Qt asks the window system.
+    """
+    qt = sys.modules.get("rendercanvas.qt")
+    if getattr(qt, "QtGui", None) is None or qt.QtGui.QGuiApplication.instance() is None:
+        io = imgui.get_io()
+        return io.key_ctrl, io.key_shift
+    modifiers = qt.QtGui.QGuiApplication.queryKeyboardModifiers()
+    held = qt.QtCore.Qt.KeyboardModifier
+    return bool(modifiers & held.ControlModifier), bool(modifiers & held.ShiftModifier)
 
 
 def draw_roi_table(
@@ -195,10 +213,10 @@ def draw_roi_table(
             if rgb is not None:
                 imgui.pop_style_color()
             if clicked:
-                io = imgui.get_io()
-                if io.key_ctrl and on_ctrl_select is not None:
+                ctrl, shift = held_modifiers()
+                if ctrl and on_ctrl_select is not None:
                     on_ctrl_select(item)
-                elif io.key_shift and on_shift_select is not None:
+                elif shift and on_shift_select is not None:
                     on_shift_select(item)
                 else:
                     if row >= pinned:

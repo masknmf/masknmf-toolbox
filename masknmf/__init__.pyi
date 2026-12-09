@@ -83,6 +83,7 @@ from .visualization import (
     MotionCorrectionVis as MotionCorrectionVis,
     SingleSessionDemixingVis as SingleSessionDemixingVis,
     MultiSessionDemixingVis as MultiSessionDemixingVis,
+    MultiResultDemixingVis as MultiResultDemixingVis,
     ClassificationVis as ClassificationVis,
 )
 from .diagnostics import (

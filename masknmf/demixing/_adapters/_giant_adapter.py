@@ -14,9 +14,19 @@ sources), row i being the i-th True pixel of ``summary/sources/sel_pix`` in C or
 
 SILo fits each subproblem (a connected group of sources and their pixels) as
     registered / lambda = footprints @ denoised + B
-with footprints summing to one per source. Neither writer saves B, the per-pixel baseline, so there is no background
-or residual here. GIAnT-MATLAB multiplies its traces back by lambda (its ``photonScale``), so they are in the units of
-the registered movie; subcell's are in units of lambda, which it does not save.
+with footprints summing to one per source. GIAnT-MATLAB multiplies its traces back by lambda (its ``photonScale``), so
+they are in the units of the registered movie; subcell's are in units of lambda, which it does not save.
+
+Neither writer saves B, the per-pixel baseline. Both save its projection on each footprint,
+    F0 = H' B / sum(H^2)        (extractTrial.m, F0 = (H_est'*B_est)./sum(H_est.^2,1)')
+For GIAnT-MATLAB, whose F0 is in the units of the movie, the background here is B rebuilt in two steps:
+    1. each pixel's slow baseline, GIAnT's own cubic B-spline with knots every half baseline window and its curvature
+       penalty (fitB in extractTrial.m), fit to registered - footprints @ denoised over the frames GIAnT kept;
+    2. the least-norm correction within the footprints' span that makes H' B / sum(H^2) equal the saved F0 at every
+       frame. GIAnT's fast surround predictors live in this correction where they touch a source.
+The background shown is B less its mean over frames. The residual is taken with the least-squares traces, as masknmf's
+raw residual is with its raw traces and as the paper's raw-residual movies are (``movie_giant_raw_residual.py``):
+    residual = registered - footprints @ dF_ls - B
 """
 import os
 from dataclasses import dataclass
@@ -99,6 +109,10 @@ class GiantFields:
     least_squares: np.ndarray  ## (frames, sources)
     shifts: np.ndarray  ## (frames, 2), (row, col)
     discard_frames: np.ndarray  ## (frames,)
+    f0: np.ndarray | None = None  ## (frames, sources) in the movie's units; None when they are lambda's
+    baseline_window: float | None = None  ## frames
+    knot_factor: float = 0.5
+    curvature_penalty: float = 30.0
 
 
 def read_subcell_trial(trial_dir: str | os.PathLike) -> GiantFields:
@@ -183,6 +197,12 @@ def read_giant_matlab_run(run_dir: str | os.PathLike) -> GiantFields:
         motion = np.stack([path["frame_info/offlineYshifts"][:].ravel(), path["frame_info/offlineXshifts"][:].ravel()],
                           axis=-1).astype(np.float32)
         discard_frames = np.asarray(path["frame_info/discard_frames"][:]).ravel().astype(bool)
+        f0 = np.asarray(path["sources/temporal/F0"][:, activity_channel - 1, :], np.float32) if "sources/temporal/F0" in path else None
+        params = summary["params"]
+        baseline_window = float(read_scalar(params["baselineWindow_samps"])) if "baselineWindow_samps" in params else None
+        ## NOTE: fitB's defaults; a run sets them only through these undocumented params
+        knot_factor = float(read_scalar(params["baselineKnotFactor"])) if "baselineKnotFactor" in params else 0.5
+        curvature_penalty = float(read_scalar(params["baselinePenalty"])) if "baselinePenalty" in params else 30.0
 
     registered = GiantRegisteredArray(tifffile.memmap(filepath_registered), num_channels, activity_channel - 1,
                                       planes_last=False)
@@ -201,7 +221,136 @@ def read_giant_matlab_run(run_dir: str | os.PathLike) -> GiantFields:
         # StripRegistration samples each frame at canvas + motion, so the content moves by -motion
         shifts=-motion,
         discard_frames=discard_frames,
+        f0=f0,
+        baseline_window=baseline_window,
+        knot_factor=knot_factor,
+        curvature_penalty=curvature_penalty,
     )
+
+
+def bspline_basis(num_frames: int, knot_spacing: float) -> np.ndarray:
+    """
+    Uniform cubic B-splines on frames 0..num_frames-1, (frames, knot intervals + 3), the spacing adjusted so whole
+    intervals tile the trial; GIAnT's bsplineBasis (extractTrial.m).
+    """
+    t = np.arange(num_frames, dtype=np.float64)
+    num_intervals = max(1, round((num_frames - 1) / knot_spacing))
+    u = t / (max(num_frames - 1, 1) / num_intervals)
+    interval = np.minimum(np.floor(u), num_intervals - 1).astype(np.int64)
+    f = u - interval
+    values = np.stack([(1 - f) ** 3, 3 * f ** 3 - 6 * f ** 2 + 4, -3 * f ** 3 + 3 * f ** 2 + 3 * f + 1, f ** 3], axis=1) / 6
+    basis = np.zeros((num_frames, num_intervals + 3))
+    np.add.at(basis, (np.repeat(np.arange(num_frames), 4), (interval[:, None] + np.arange(4)).ravel()), values.ravel())
+    return basis
+
+
+class GiantBaseline:
+    """
+    B rebuilt from a GIAnT-MATLAB run: each pixel's penalized spline baseline plus a correction along the footprints
+    that reproduces the saved F0 (see the module docstring). Fit on first use, one pass over the registered movie.
+    """
+
+    chunk_size = 500
+
+    def __init__(self, registered: GiantRegisteredArray, footprints: sp.coo_matrix, denoised: np.ndarray,
+                 f0: np.ndarray, discard_frames: np.ndarray, baseline_window: float, knot_factor: float,
+                 curvature_penalty: float):
+        self._registered = registered
+        self._footprints = sp.csr_matrix(footprints, dtype=np.float64)  ## (pixels, sources)
+        self._denoised = denoised
+        self._f0 = f0
+        self._discard_frames = discard_frames
+        self._basis = bspline_basis(registered.shape[0], knot_factor * baseline_window)  ## (frames, K)
+        self._curvature_penalty = curvature_penalty
+        self._coefficients = None  ## (pixels, K)
+        self._correction = None  ## (frames, sources)
+
+    def _fit(self):
+        num_frames, height, width = self._registered.shape
+        num_knots = self._basis.shape[1]
+        ## GIAnT's penalty: squared second differences of the coefficients, per knot interval, times the data weight
+        second_differences = np.diff(np.eye(num_knots), n=2, axis=0)
+        penalty = second_differences.T @ second_differences / (num_knots - 3)
+        outer = (self._basis[:, :, None] * self._basis[:, None, :]).reshape(num_frames, -1)  ## (frames, K * K)
+        gram = np.zeros((height * width, num_knots * num_knots))
+        moments = np.zeros((height * width, num_knots))
+        weight_totals = np.zeros(height * width)
+        for start in range(0, num_frames, self.chunk_size):
+            ids = np.arange(start, min(start + self.chunk_size, num_frames))
+            remainder = self._registered[start:ids[-1] + 1].reshape(len(ids), -1).astype(np.float64)
+            remainder -= (self._footprints @ self._denoised[ids].T.astype(np.float64)).T
+            weights = np.isfinite(remainder) & ~self._discard_frames[ids, None]
+            remainder = np.where(weights, remainder, 0.0)
+            gram += weights.T @ outer[ids]
+            moments += remainder.T @ self._basis[ids]
+            weight_totals += weights.sum(axis=0)
+        gram = gram.reshape(-1, num_knots, num_knots) + self._curvature_penalty * weight_totals[:, None, None] * penalty
+        ## NOTE: the penalty leaves level and slope free, so a pixel no frame recorded needs the ridge to solve (to 0)
+        gram += 1e-9 * np.maximum(weight_totals, 1.0)[:, None, None] * np.eye(num_knots)
+        self._coefficients = np.linalg.solve(gram, moments[:, :, None])[:, :, 0]
+
+        smooth_on_footprints = self._basis @ (self._coefficients.T @ self._footprints)  ## (frames, sources), H' S
+        squared_norms = np.asarray(self._footprints.multiply(self._footprints).sum(axis=0)).ravel()
+        target = squared_norms[None] * np.nan_to_num(self._f0.astype(np.float64))
+        gap = np.where(np.isfinite(self._f0), target - smooth_on_footprints, 0.0)
+        self._correction = gap @ np.linalg.pinv((self._footprints.T @ self._footprints).toarray()).T
+        self.agreement = float(np.corrcoef(smooth_on_footprints[np.isfinite(self._f0)], target[np.isfinite(self._f0)])[0, 1])
+
+    @property
+    def mean_frame(self) -> np.ndarray:
+        """B averaged over every frame, (height, width)."""
+        if self._coefficients is None:
+            self._fit()
+        _, height, width = self._registered.shape
+        mean = self._basis.mean(axis=0) @ self._coefficients.T + self._footprints @ self._correction.mean(axis=0)
+        return mean.reshape(height, width).astype(np.float32)
+
+    def frames(self, frame_ids: np.ndarray) -> np.ndarray:
+        """B at frame_ids, (k, height, width)."""
+        if self._coefficients is None:
+            self._fit()
+        _, height, width = self._registered.shape
+        background = self._basis[frame_ids] @ self._coefficients.T + (self._footprints @ self._correction[frame_ids].T).T
+        return background.reshape(len(frame_ids), height, width).astype(np.float32)
+
+
+class GiantBackgroundArray(LazyFrameLoader):
+    """GIAnT's baseline B less its mean over frames, rebuilt by GiantBaseline, (frames, height, width)."""
+
+    def __init__(self, baseline: GiantBaseline, shape: tuple[int, int, int]):
+        self._baseline = baseline
+        self._shape = shape
+
+    @property
+    def dtype(self):
+        return np.float32
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return self._shape
+
+    @property
+    def ndim(self) -> int:
+        return 3
+
+    def _compute_at_indices(self, indices) -> np.ndarray:
+        return self._baseline.frames(np.atleast_1d(np.arange(self._shape[0])[indices])) - self._baseline.mean_frame
+
+
+class GiantResidualArray(GiantBackgroundArray):
+    """registered - footprints @ least-squares traces - B; NaN where no recorded pixel landed."""
+
+    def __init__(self, baseline: GiantBaseline, shape: tuple[int, int, int], registered: GiantRegisteredArray,
+                 signals: SignalsArray):
+        super().__init__(baseline, shape)
+        self._registered = registered
+        self._signals = signals
+
+    def _compute_at_indices(self, indices) -> np.ndarray:
+        frame_ids = np.atleast_1d(np.arange(self._shape[0])[indices])
+        signals = self._signals[frame_ids]
+        signals = signals.cpu().numpy() if isinstance(signals, torch.Tensor) else np.asarray(signals)
+        return self._registered[frame_ids] - signals.reshape(len(frame_ids), *self._shape[1:]) - self._baseline.frames(frame_ids)
 
 
 class GiantResults(BaseResults):
@@ -277,8 +426,14 @@ class GiantResults(BaseResults):
         self._temporal_demixed = torch.from_numpy(fields.denoised)
         self._temporal_demixed_raw = torch.from_numpy(fields.least_squares)
         self._signals_array = SignalsArray.from_tensors(self._fov_shape, self._spatial_demixed, self._temporal_demixed)
+        self._signals_array_raw = SignalsArray.from_tensors(self._fov_shape, self._spatial_demixed, self._temporal_demixed_raw)
         self._shifts = fields.shifts
         self._discard_frames = fields.discard_frames
+        self._baseline = None
+        if fields.f0 is not None and fields.baseline_window is not None:
+            self._baseline = GiantBaseline(fields.registered, fields.footprints, fields.denoised, fields.f0,
+                                           fields.discard_frames, fields.baseline_window, fields.knot_factor,
+                                           fields.curvature_penalty)
 
         self._device = torch.device("cpu")
         self.to(device)
@@ -289,6 +444,7 @@ class GiantResults(BaseResults):
         self._temporal_demixed = self._temporal_demixed.to(updated_device)
         self._temporal_demixed_raw = self._temporal_demixed_raw.to(updated_device)
         self._signals_array.to(updated_device)
+        self._signals_array_raw.to(updated_device)
         self._device = updated_device
 
     @property
@@ -337,19 +493,43 @@ class GiantResults(BaseResults):
         return self._shifts
 
     @property
-    def fluctuating_background_array(self) -> None:
-        """None: neither writer saves the per-pixel baseline B."""
-        return None
+    def baseline(self) -> GiantBaseline | None:
+        """The rebuilt B; None for subcell, whose F0 is in units of lambda."""
+        return self._baseline
 
     @property
-    def raw_residual_array(self) -> None:
-        """None: the residual needs B, which neither writer saves."""
-        return None
+    def fluctuating_background_array(self) -> GiantBackgroundArray | None:
+        """B less its mean over frames, rebuilt from GIAnT-MATLAB's F0 (see the module docstring); None for subcell."""
+        return None if self._baseline is None else GiantBackgroundArray(self._baseline, self.shape)
 
     @property
-    def fluctuating_background_roi_averages(self) -> None:
-        return None
+    def raw_residual_array(self) -> GiantResidualArray | None:
+        """registered - footprints @ least-squares traces - B; None for subcell."""
+        if self._baseline is None:
+            return None
+        return GiantResidualArray(self._baseline, self.shape, self._registered_array, self._signals_array_raw)
+
+    def _compute_roi_averages(self) -> dict[str, np.ndarray]:
+        """Each source's footprint-weighted average of B and of the residual, (sources, frames); footprints sum to one."""
+        if getattr(self, "_roi_averages_cache", None) is None:
+            footprints = sp.csr_matrix(self._spatial_demixed.cpu().to_dense().numpy())
+            averages = {name: np.zeros((footprints.shape[1], self.shape[0]), np.float32) for name in ("background", "residual")}
+            arrays = {"background": self.fluctuating_background_array, "residual": self.raw_residual_array}
+            for start in range(0, self.shape[0], GiantBaseline.chunk_size):
+                stop = min(start + GiantBaseline.chunk_size, self.shape[0])
+                for name, array in arrays.items():
+                    averages[name][:, start:stop] = footprints.T @ np.nan_to_num(array[start:stop].reshape(stop - start, -1)).T
+            self._roi_averages_cache = averages
+        return self._roi_averages_cache
 
     @property
-    def residual_roi_averages(self) -> None:
-        return None
+    def fluctuating_background_roi_averages(self) -> torch.Tensor | None:
+        if self._baseline is None:
+            return None
+        return torch.from_numpy(self._compute_roi_averages()["background"]).to(self._device)
+
+    @property
+    def residual_roi_averages(self) -> torch.Tensor | None:
+        if self._baseline is None:
+            return None
+        return torch.from_numpy(self._compute_roi_averages()["residual"]).to(self._device)

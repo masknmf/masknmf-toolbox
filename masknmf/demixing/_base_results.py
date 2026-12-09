@@ -10,6 +10,22 @@ from masknmf.demixing.demixing_arrays import FluctuatingBackgroundArray
 from masknmf.utils import SparseCOOTensor
 from masknmf.demixing.local_correlation import local_correlation_image
 
+
+def frames_as_numpy(movie, frame_ids: np.ndarray) -> np.ndarray:
+    """
+    The frames ``frame_ids`` of any masknmf movie as a numpy array, (k, height, width). A contiguous run is read as a
+    slice, which every lazy array supports, and a movie computed on the GPU comes back to the host.
+    """
+    frame_ids = np.asarray(frame_ids)
+    if frame_ids.size > 0 and np.array_equal(frame_ids, np.arange(frame_ids[0], frame_ids[0] + frame_ids.size)):
+        frames = movie[int(frame_ids[0]):int(frame_ids[0]) + frame_ids.size]
+    else:
+        frames = movie[frame_ids]
+    if isinstance(frames, torch.Tensor):
+        return frames.cpu().numpy()
+    return np.asarray(frames)
+
+
 class BaseResults:
 
     # an adapter reads another pipeline's results: it sets these four and overrides matches and from_path
@@ -17,6 +33,7 @@ class BaseResults:
     source = ""  # names what the adapter opens, in the CLI and launcher help
     raw_source = ""  # names what --raw must be, when the adapter cannot open without it
     patterns = ()  # file dialog patterns beyond *.h5 *.hdf5
+    fits_raw = False  # True when the raw movie from_path takes is the movie the pipeline demixed, e.g. another pipeline's registered movie
     _raw_residual_correlation_image: torch.Tensor | None = None
 
     def __init__(self):

@@ -258,10 +258,13 @@ def read_good_frames(path: str | Path | None) -> np.ndarray | None:
 def crop_to_good_frames(movie: ArrayLike | np.ndarray | None, good_frames: np.ndarray | None, num_frames_results: int):
     """
     movie cut to the frames a run kept, when movie is the whole recording and the results hold only those frames;
-    movie as it is otherwise.
+    movie as it is otherwise. A movie longer than good_frames is the recording of a run that was given only its first
+    frames, so the frames past good_frames are dropped.
     """
     if movie is None or good_frames is None or movie.shape[0] == num_frames_results:
         return movie
+    if movie.shape[0] > good_frames.shape[0]:
+        good_frames = np.concatenate([good_frames, np.zeros(movie.shape[0] - good_frames.shape[0], dtype=bool)])
     if movie.shape[0] != good_frames.shape[0] or int(good_frames.sum()) != num_frames_results:
         return movie
     return OphysArray(movie, negative_indicator=False, good_frames=good_frames)
