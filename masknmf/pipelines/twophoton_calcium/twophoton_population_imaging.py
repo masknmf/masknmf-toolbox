@@ -2,7 +2,7 @@ import masknmf
 from masknmf.arrays import LazyFrameLoader, ArrayLike
 
 from masknmf.pipelines._base import BasePipeline
-from masknmf.pipelines.configs.motion_correction_configs import RigidMotionCorrectionConfig, MotionCorrectionConfigs
+from masknmf.pipelines.configs.motion_correction_configs import PiecewiseRigidMotionCorrectionConfig, MotionCorrectionConfigs
 from masknmf.pipelines.configs.compression_configs import CompressDenoiseConfig, CompressionConfigs
 from masknmf.pipelines.configs.demixing_configs import NMFConfig, CustomInitConfig, SuperpixelInitConfig, SpatialHighpassConfig, SinglepassDemixingConfig, MultipassDemixingConfig, SpatialHighpassConfigs, MultipassDemixingConfigs
 
@@ -41,7 +41,7 @@ class TwoPhotonCalciumPipeline(BasePipeline):
     @classmethod
     def default_configs(cls) -> dict:
         """
-        Rigid motion correction, compression with denoising, and positive-signed demixing: two passes over the spatially
+        Piecewise rigid motion correction, compression with denoising, and positive-signed demixing: two passes over the spatially
         highpassed data, then three over the unfiltered data. The demixing passes get the run's spline detrender, built
         from its frame rate.
         """
@@ -63,8 +63,8 @@ class TwoPhotonCalciumPipeline(BasePipeline):
                                       sign="positive")
             unfiltered_passes.append(SinglepassDemixingConfig(curr_init_conf, curr_nmf_conf))
 
-        return {'motion_correct_config': RigidMotionCorrectionConfig(),
-                'compress_config': CompressDenoiseConfig(),
+        return {'motion_correct_config': PiecewiseRigidMotionCorrectionConfig(),
+                'compress_config': CompressDenoiseConfig(block_sizes=(32, 32)),
                 'spatial_highpass_config': SpatialHighpassConfig(),
                 'filtered_demixing_config': MultipassDemixingConfig(filtered_passes),
                 'unfiltered_demixing_config': MultipassDemixingConfig(unfiltered_passes)}
