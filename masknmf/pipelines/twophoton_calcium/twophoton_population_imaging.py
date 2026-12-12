@@ -64,7 +64,7 @@ class TwoPhotonCalciumPipeline(BasePipeline):
             unfiltered_passes.append(SinglepassDemixingConfig(curr_init_conf, curr_nmf_conf))
 
         return {'motion_correct_config': PiecewiseRigidMotionCorrectionConfig(),
-                'compress_config': CompressDenoiseConfig(),
+                'compress_config': CompressDenoiseConfig(block_sizes=(32, 32)),
                 'spatial_highpass_config': SpatialHighpassConfig(),
                 'filtered_demixing_config': MultipassDemixingConfig(filtered_passes),
                 'unfiltered_demixing_config': MultipassDemixingConfig(unfiltered_passes)}
